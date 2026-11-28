@@ -18,6 +18,35 @@ The tool runs a local web server on your Windows PC and serves a live tabbed das
 
 ---
 
+## Connection Topologies & Available Data (USB vs. Wi-Fi)
+
+You do **not** need to connect your Windows PC via both DCS52 USB and LNWI Wi-Fi at the same time. **TotalTrainTool** adapts to whichever connection mode(s) you enable in the runtime **Setup** dialog:
+
+### Is LNWI Wi-Fi Needed When Connected via DCS52 USB?
+* **No.** When your Windows PC is connected to the DCS52's rear USB port (or connected to JMRI's `LocoNetOverTcp` server), the app already receives the complete **Layer 2 (LocoNet)** stream. Because the LNWI translates every mobile throttle command onto LocoNet, all mobile throttle speed, direction, function, and turnout actions are captured in full over Layer 2 without joining the LNWI Wi-Fi.
+* *(Note: If JMRI is running on the same PC and occupying the DCS52 USB COM port, close JMRI for Direct USB mode or use JMRI `LocoNetOverTcp` mode to share the stream without a COM port conflict.)*
+
+### What Extra Data Is Available With Both USB and Wi-Fi Connected?
+Enabling the **Layer 3 Passive WiThrottle Monitor** alongside **Layer 2 (DCS52 USB)** adds network- and socket-level telemetry that USB LocoNet capture alone cannot see:
+* **Layer 3 Socket & Session Metrics:** Connection reachability to the LNWI (`192.168.7.1:12090` by default) or JMRI WiThrottle server, TCP handshake latency (`ms`), server software/protocol version, and heartbeat interval.
+* **WiThrottle-Level Power & Protocol State:** Track power state (`ON` / `OFF` / `Unknown`) and server protocol messages as reported at the WiThrottle TCP layer.
+* **Cross-Layer & Capacity Diagnostics:** Side-by-side Layer 3 WiThrottle events and Layer 2 LocoNet frames to help diagnose Wi-Fi/bridge behavior and detect when an LNWI rejects connections at its 4-device limit.
+
+### Connection Topology Comparison
+
+| Setup Scenario | DCS52 USB Needed? | LNWI Wi-Fi Needed? | Data & Telemetry Captured |
+| :--- | :--- | :--- | :--- |
+| **1. Direct DCS52 USB Only** *(Recommended starting mode)* | Yes (PC to DCS52 rear USB, JMRI closed) | No | Full Layer 2 LocoNet traffic: all 20 DCS52 slots, `SLOTMAX`/`STEAL`/`DISPATCH`, MU consists, `SWITCH` turnouts, `OpSw` changes, and **all mobile throttle commands** translated onto LocoNet by the LNWI |
+| **2. JMRI `LocoNetOverTcp` Only** | No (JMRI holds the USB port) | No | Full Layer 2 LocoNet traffic relayed over TCP port `1234` concurrently with JMRI, plus optional Layer 3 telemetry if pointing WiThrottle at JMRI |
+| **3. Direct USB + LNWI Wi-Fi** | Yes | Yes (PC joined to `Dtx1-LnServer_XXXX-7`) | Full Layer 2 LocoNet traffic **plus** Layer 3 LNWI reachability, TCP handshake latency, server version, heartbeat interval, WiThrottle track power state, and 4-device limit checks |
+| **4. Offline Simulator** | No | No | Built-in synthetic LocoNet frames for verifying the UI, filters, and exports offline |
+
+### Operational Notes for LNWI Wi-Fi
+* **LNWI 4-Device Limit:** Each LNWI supports up to **4 concurrent Wi-Fi devices**. Connecting your Windows PC to the LNWI Wi-Fi uses **1 of those 4 slots**, leaving 3 slots for mobile throttles.
+* **LNWI Traffic Visibility & Routing:** Joining the LNWI Wi-Fi creates a dedicated point-to-point link to `192.168.7.1:12090`; it does not mirror raw TCP packets from other phones and does not route Internet/WAN traffic. If using a single Wi-Fi adapter on Windows, uncheck *Connect automatically* on your home Wi-Fi profile during testing so Windows does not drop the LNWI SSID.
+
+---
+
 ## Key Features Implemented
 
 * **Tabbed Web Interface (NiceGUI):**
@@ -29,7 +58,7 @@ The tool runs a local web server on your Windows PC and serves a live tabbed das
 * **Runtime Setup Menu (`sniffer_config.json`):**
   * Launches with zero hard-coded layout details.
   * Automatically scans available Windows COM ports.
-  * Lets the user switch at runtime between **Direct DCS52 USB (COM Port)**, **JMRI `LocoNetOverTcp` (TCP Socket)**, and **Offline Simulator (Test Mode)**.
+  * Lets the user switch at runtime between **Direct DCS52 USB (COM Port)**, **JMRI `LocoNetOverTcp` (TCP Socket)**, and **Offline Simulator (Test Mode)**, and optionally enable the **Layer 3 Passive WiThrottle Monitor**.
 
 ---
 
@@ -43,12 +72,8 @@ The tool runs a local web server on your Windows PC and serves a live tabbed das
 | `transports.py` | Selectable Layer 2 readers (Direct USB COM, JMRI `LocoNetOverTcp`, Offline Simulator) and Layer 3 passive WiThrottle monitor |
 | `requirements.txt` | Python package dependencies (`nicegui`, `pyserial`) |
 | `Run_TotalTrainTool.bat` | One-click Windows launcher that sets up a local virtual environment, installs dependencies, and starts `app.py` |
-| [`doc/DCC_Architecture_Summary_Figure.jpg`](doc/DCC_Architecture_Summary_Figure.jpg) | Visual diagram of the 3-layer DCC/LocoNet/WiThrottle architecture and diagnostic tap points |
-| [`doc/TotalTrainTool End-User Testing & Data Collection Guide.pdf`](doc/TotalTrainTool%20End-User%20Testing%20%26%20Data%20Collection%20Guide.pdf) | End-user testing, setup, and log collection guide |
-
-### Architecture Overview
-
-![DCC Architecture Summary](doc/DCC_Architecture_Summary_Figure.jpg)
+| `doc/DCC_Architecture_Summary_Figure.jpg` | Visual diagram of the 3-layer DCC/LocoNet/WiThrottle architecture and diagnostic tap points |
+| `doc/TotalTrainTool End-User Testing & Data Collection Guide.pdf` | End-user testing, setup, and log collection guide |
 
 ---
 
@@ -57,9 +82,9 @@ The tool runs a local web server on your Windows PC and serves a live tabbed das
 ### 1. Operating System & Browser
 * **Windows 10 or Windows 11 (64-bit)**
 * Any modern web browser (**Microsoft Edge**, **Google Chrome**, or **Firefox**)
-* **Internet connection** is required **only once** during initial setup to install Python and its packages. After setup, the tool runs completely offline on `localhost`.
+* **Internet connection** is required **only once** during initial setup to install Python and its packages (not needed if running the standalone `TotalTrainTool.exe` release). After setup, the tool runs completely offline on `localhost`.
 
-### 2. Install Python 3.10+ (Required)
+### 2. Install Python 3.10+ (Required When Running From Source)
 TotalTrainTool requires **Python 3.10 or newer** (which includes `pip` and `venv`).
 
 **Option A — Install via Windows Package Manager (`winget`) (Recommended):**
@@ -69,44 +94,24 @@ Open **PowerShell** or **Command Prompt** and run:
 winget install -e --id Python.Python.3.12
 ```
 
-Close and reopen PowerShell after installation, then verify Python and `pip` are on your `PATH`:
+**Option B — Direct Installer:**
+Download the 64-bit Windows installer from [python.org/downloads](https://www.python.org/downloads/) and ensure **"Add python.exe to PATH"** is checked during installation.
 
-```powershell
-python --version
-pip --version
-```
-
-**Option B — Manual Installer:**
-Download the 64-bit Windows installer from `https://www.python.org/downloads/`. On the first installer screen, be sure to check **"Add python.exe to PATH"**.
-
-### 3. Install Supporting Python Packages (`nicegui` & `pyserial`)
+### 3. Install Python Supporting Libraries
 The required Python libraries listed in `requirements.txt` are:
 * `nicegui>=2.0.0` (Local FastAPI/WebSocket web UI framework)
 * `pyserial>=3.5` (Windows USB COM port serial reader and port scanner)
 
-**Automatic Install (Easiest):**
-Double-click **`Run_TotalTrainTool.bat`**. On first run, it automatically creates a local virtual environment at `%LOCALAPPDATA%\TotalTrainTool\venv` (keeping Google Drive fast by not syncing venv files) and installs `requirements.txt`.
+**Automatic Install (Easiest):** Double-click **`Run_TotalTrainTool.bat`**. On first run, it automatically creates a local virtual environment at `%LOCALAPPDATA%\TotalTrainTool\venv` (keeping cloud-synced folders fast by not syncing `venv` files) and installs `requirements.txt`.
 
-**Manual Install via PowerShell:**
-If you prefer to set up the environment manually, run the following commands in **PowerShell**:
+**Manual Install via PowerShell:** If you prefer to set up the environment manually, run the following commands in **PowerShell**:
 
 ```powershell
-# 1. Clone the repository and navigate to the project folder
-git clone https://github.com/<your-username>/TotalTrainTool.git
-cd TotalTrainTool
-
-# 2. Create a local virtual environment (stored in %LOCALAPPDATA% by default)
 python -m venv "$env:LOCALAPPDATA\TotalTrainTool\venv"
-
-# 3. Allow script execution for the current PowerShell session (if prompted)
-Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
-
-# 4. Activate the virtual environment
 & "$env:LOCALAPPDATA\TotalTrainTool\venv\Scripts\Activate.ps1"
-
-# 5. Upgrade pip and install required packages
 python -m pip install --upgrade pip
 pip install -r requirements.txt
+python app.py
 ```
 
 ### 4. DCS52 USB Serial Driver Check (Built into Windows 10/11)
@@ -120,40 +125,6 @@ Get-PnpDevice -Class Ports -Status OK | Format-Table FriendlyName, Status
 
 ### 5. Optional: JMRI & Java (Only if Using `LocoNetOverTcp` Mode)
 If you want to run **JMRI** and **TotalTrainTool** at the same time on the same Windows PC, Windows will not allow both programs to open the DCS52 USB COM port simultaneously. Instead:
-1. Ensure **Java 11+** and **JMRI** are installed on your PC.
-2. In JMRI, open **LocoNet → Start LocoNetOverTcp Server** (default port `1234`).
-3. In TotalTrainTool's **Setup** menu, select **JMRI LocoNetOverTcp (TCP Socket)** pointing to `127.0.0.1:1234`.
-
-### 6. Optional: Windows Firewall Rule (For Future Roaming Tablet Access)
-For local testing on the same PC (`http://localhost:8080`), no firewall changes are needed. Later, when you add a second USB Wi-Fi adapter to let tablets/phones on your home LAN view the dashboard, allow inbound TCP port `8080` on Private networks (run PowerShell **as Administrator**):
-
-```powershell
-New-NetFirewallRule -DisplayName "TotalTrainTool NiceGUI (Port 8080)" -Direction Inbound -Protocol TCP -LocalPort 8080 -Profile Private -Action Allow
-```
-
----
-
-## How to Run & Test
-
-### Quick Launch
-1. Double-click **`Run_TotalTrainTool.bat`** in the project root folder.
-2. Open **`http://localhost:8080`** in your browser on that PC.
-
-### Recommended 3-Stage Verification
-1. **Stage 1 — Offline Simulator (No Hardware Required):**
-   * Click **Start** in the top bar (defaults to Simulator Mode).
-   * Verify live packets stream in **Live Stream**, 3 sample locos appear in **DCS52 Slots (20)**, turnouts log in **Switch & OpSw Log**, and **Export CSV / JSON** writes files to `./logs`.
-2. **Stage 2 — Direct DCS52 USB:**
-   * Close JMRI (so the COM port is free) and plug your PC into the DCS52 rear USB port.
-   * Click **Setup**, choose **Direct DCS52 USB (COM Port)**, select your DCS52 COM port (`57600` baud, RTS/CTS enabled), and click **Save & Connect**.
-   * Operate a throttle or throw a turnout to watch live LocoNet frames decode.
-3. **Stage 3 — JMRI `LocoNetOverTcp` + LNWI Wi-Fi:**
-   * Start JMRI's **LocoNetOverTcp Server** (port `1234`).
-   * Connect your PC's Wi-Fi to the LNWI SSID (`Dtx1-LnServer_XXXX-7`). *(Uncheck "Connect automatically" on your home Wi-Fi while testing on a single adapter so Windows does not drop the LNWI network.)*
-   * In **Setup**, select **JMRI LocoNetOverTcp** (`127.0.0.1:1234`), enable **Layer 3 Passive WiThrottle Monitor** (`192.168.7.1:12090`), and click **Save & Connect**.
-
----
-
-## Operational Notes
-* **LNWI 4-Device Limit:** Each LNWI supports up to 4 concurrent Wi-Fi devices. Connecting the Windows PC to the LNWI Wi-Fi uses 1 of those 4 slots, leaving 3 for mobile throttles.
-* **LNWI Traffic Visibility:** Joining the LNWI Wi-Fi does not mirror raw TCP packets from other phones, but every throttle command those phones send is translated by the LNWI onto LocoNet—where TotalTrainTool captures it in full over Layer 2.
+1. Open **JMRI** (which requires Java 11 or 17).
+2. In JMRI's top menu, select **LocoNet → Start LocoNetOverTcp Server** (default TCP port `1234`).
+3. In TotalTrainTool's **Setup** dialog, select **JMRI LocoNetOverTcp (TCP Socket)** pointing to `127.0.0.1:1234`.
