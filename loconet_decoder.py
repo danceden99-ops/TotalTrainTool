@@ -78,6 +78,10 @@ class LocoNetDecoder:
 
         op = pkt[0]
 
+        # LocoNet Bus Busy (0x81)
+        if op == 0x81:
+            return PacketEvent(ts, "L2-LocoNet", "BUS", "-", "LocoNet Bus Busy (OPC_BUSY)", raw_hex)
+
         # Track Power / Global States
         if op == 0x82:
             self.track_power = "OFF"
@@ -118,19 +122,57 @@ class LocoNetDecoder:
             addr = self._slot_addr_str(slot)
             return PacketEvent(ts, "L2-LocoNet", "FUNC", addr, f"Slot {slot}: {' '.join(f_list) or 'F5-F8 Off'}", raw_hex)
 
-        # Switch / Turnout Command (0xB0) - also carries OpSw commands when device is in OpSw mode
-        if op == 0xB0 and len(pkt) == 4:
+        # Functions F9-F12 (0xA3)
+        if op == 0xA3 and len(pkt) == 4:
+            slot, snd2 = pkt[1], pkt[2]
+            f_list = [f"F{9+i}" for i in range(4) if (snd2 & (1 << i))]
+            addr = self._slot_addr_str(slot)
+            return PacketEvent(ts, "L2-LocoNet", "FUNC", addr, f"Slot {slot}: {' '.join(f_list) or 'F9-F12 Off'}", raw_hex)
+
+        # Switch / Turnout Command (0xB0, 0xBD with ACK) - also carries OpSw commands when device is in OpSw mode
+        if op in (0xB0, 0xBD) and len(pkt) == 4:
             sw1, sw2 = pkt[1], pkt[2]
             sw_addr = ((sw2 & 0x0F) << 7 | (sw1 & 0x7F)) + 1
             state = "CLOSED (c)" if (sw2 & 0x20) else "THROWN (t)"
             output = "ON" if (sw2 & 0x10) else "OFF"
+            ack_suffix = " [ACK]" if op == 0xBD else ""
             ev = PacketEvent(
                 ts, "L2-LocoNet", "SWITCH", f"SW {sw_addr}",
-                f"Turnout / OpSw {sw_addr} -> {state} (Output {output})", raw_hex
+                f"Turnout / OpSw {sw_addr} -> {state} (Output {output}){ack_suffix}", raw_hex
             )
             self.switch_events.insert(0, ev)
             self.switch_events = self.switch_events[:250]
             return ev
+
+        # Turnout / Switch Sensor Feedback Report (0xB1)
+        if op == 0xB1 and len(pkt) == 4:
+            sw1, sw2 = pkt[1], pkt[2]
+            sw_addr = ((sw2 & 0x0F) << 7 | (sw1 & 0x7F)) + 1
+            if sw2 & 0x40:
+                inp = "Aux" if (sw2 & 0x20) else "Switch"
+                level = "HI" if (sw2 & 0x10) else "LO"
+                detail = f"{inp} Input {level}"
+            else:
+                c_st = "CLOSED" if (sw2 & 0x20) else "not-C"
+                t_st = "THROWN" if (sw2 & 0x10) else "not-T"
+                detail = f"{c_st}, {t_st}"
+            ev = PacketEvent(
+                ts, "L2-LocoNet", "SWITCH", f"SW {sw_addr}",
+                f"Turnout {sw_addr} Feedback ({detail})", raw_hex
+            )
+            self.switch_events.insert(0, ev)
+            self.switch_events = self.switch_events[:250]
+            return ev
+
+        # Block Occupancy / General Sensor Input Report (0xB2)
+        if op == 0xB2 and len(pkt) == 4:
+            in1, in2 = pkt[1], pkt[2]
+            sensor_addr = (((in2 & 0x0F) << 7) | (in1 & 0x7F)) * 2 + (1 if (in2 & 0x20) else 0) + 1
+            state = "HI (Occupied/Active)" if (in2 & 0x10) else "LO (Clear/Inactive)"
+            return PacketEvent(
+                ts, "L2-LocoNet", "SENSOR", f"LS {sensor_addr}",
+                f"Sensor {sensor_addr} -> {state}", raw_hex
+            )
 
         # Long Acknowledge (0xB4) - detect SLOTMAX / rejected requests
         if op == 0xB4 and len(pkt) == 4:
@@ -141,6 +183,40 @@ class LocoNetDecoder:
                 self.alerts.insert(0, f"[{ts}] {msg}")
                 return PacketEvent(ts, "L2-LocoNet", "ALERT", "-", msg, raw_hex, is_alert=True)
             return PacketEvent(ts, "L2-LocoNet", "ACK", "-", f"Long ACK for 0x{orig_op:02X}: ack=0x{ack1:02X}", raw_hex, is_idle=True)
+
+        # Write Slot Status 1 (0xB5)
+        if op == 0xB5 and len(pkt) == 4:
+            slot, stat = pkt[1], pkt[2]
+            status_str, consist_str, ss_str = self._decode_slot_stat(stat)
+            if slot in self.slots:
+                self.slots[slot].status = status_str
+                self.slots[slot].consist = consist_str
+                self.slots[slot].speed_steps = ss_str
+                self.slots[slot].last_seen = ts
+            return PacketEvent(
+                ts, "L2-LocoNet", "SLOT", self._slot_addr_str(slot),
+                f"Slot {slot} Status -> [{status_str}, {ss_str}-step, MU={consist_str}]", raw_hex
+            )
+
+        # Consist Function Control (0xB6)
+        if op == 0xB6 and len(pkt) == 4:
+            slot, dirf = pkt[1], pkt[2]
+            direction = "REV" if (dirf & 0x20) else "FWD"
+            funcs = self._parse_dirf_funcs(dirf)
+            return PacketEvent(
+                ts, "L2-LocoNet", "FUNC", self._slot_addr_str(slot),
+                f"Consist Slot {slot}: Dir={direction}, {funcs or 'F0-F4 Off'}", raw_hex
+            )
+
+        # Unlink / Link Consist Slots (0xB8 / 0xB9)
+        if op in (0xB8, 0xB9) and len(pkt) == 4:
+            src, dest = pkt[1], pkt[2]
+            verb = "UNLINK" if op == 0xB8 else "LINK"
+            prep = "from" if op == 0xB8 else "to"
+            return PacketEvent(
+                ts, "L2-LocoNet", "SLOT", self._slot_addr_str(src),
+                f"{verb} consist slot {src} {prep} {dest}", raw_hex
+            )
 
         # Move / Dispatch / Steal Slots (0xBA)
         if op == 0xBA and len(pkt) == 4:
@@ -155,46 +231,69 @@ class LocoNetDecoder:
                 summary = f"MOVE slot {src} -> {dest}"
             return PacketEvent(ts, "L2-LocoNet", "SLOT", self._slot_addr_str(src), summary, raw_hex)
 
+        # Request Slot Data (0xBB)
+        if op == 0xBB and len(pkt) == 4:
+            slot = pkt[1]
+            return PacketEvent(
+                ts, "L2-LocoNet", "SLOT", self._slot_addr_str(slot),
+                f"Request Slot {slot} Data (OPC_RQ_SL_DATA)", raw_hex, is_idle=True
+            )
+
+        # Request Switch State (0xBC)
+        if op == 0xBC and len(pkt) == 4:
+            sw1, sw2 = pkt[1], pkt[2]
+            sw_addr = ((sw2 & 0x0F) << 7 | (sw1 & 0x7F)) + 1
+            return PacketEvent(
+                ts, "L2-LocoNet", "SWITCH", f"SW {sw_addr}",
+                f"Request Switch {sw_addr} State (OPC_SW_STATE)", raw_hex, is_idle=True
+            )
+
         # Request Loco Address (0xBF)
         if op == 0xBF and len(pkt) == 4:
             addr = (pkt[1] << 7) | pkt[2]
             return PacketEvent(ts, "L2-LocoNet", "SLOT", str(addr), f"Request Loco Address {addr} (OPC_LOCO_ADR)", raw_hex)
 
-        # Slot Read Data (0xE7) - Updates 20-slot DCS52 table
-        if op == 0xE7 and len(pkt) >= 14:
+        # Multi-Sense / Transponding / Power Report (0xD0)
+        if op == 0xD0 and len(pkt) == 6:
+            d1, d2, d3, d4 = pkt[1], pkt[2], pkt[3], pkt[4]
+            msg_type = (d1 >> 5) & 0x03
+            if msg_type in (0, 1):
+                zone = (((d1 & 0x1F) << 7) | (d2 & 0x7F)) + 1
+                loco_addr = (d4 & 0x7F) if d3 == 0x7D else (((d3 & 0x7F) << 7) | (d4 & 0x7F))
+                state = "ENTERED" if (d1 & 0x20) else "EXITED"
+                return PacketEvent(
+                    ts, "L2-LocoNet", "TRANSPOND", str(loco_addr),
+                    f"Transponding: Loco {loco_addr} {state} Zone {zone}", raw_hex
+                )
+            return PacketEvent(
+                ts, "L2-LocoNet", "POWER", "-",
+                f"Multi-Sense Device Report (0x{d1:02X} 0x{d2:02X} 0x{d3:02X} 0x{d4:02X})", raw_hex
+            )
+
+        # Slot Read / Write Data (0xE7 / 0xEF) - Updates 20-slot DCS52 table on 0xE7
+        if op in (0xE7, 0xEF) and len(pkt) >= 14:
             slot = pkt[2]
+            is_write = op == 0xEF
+            if slot == 0x7B:
+                label = "Write" if is_write else "Read"
+                return PacketEvent(ts, "L2-LocoNet", "CLOCK", "-", f"Fast Clock {label} (Slot 123)", raw_hex, is_idle=True)
+            if slot == 0x7C:
+                label = "Write" if is_write else "Result"
+                return PacketEvent(ts, "L2-LocoNet", "PROG", "-", f"Programming Track {label} (Slot 124)", raw_hex)
+            if slot == 0x7F:
+                label = "Write" if is_write else "Read"
+                return PacketEvent(ts, "L2-LocoNet", "CONFIG", "-", f"Command Station OpSw {label} (Slot 127)", raw_hex)
+
             stat = pkt[3]
             adr_lo = pkt[4]
             spd = pkt[5]
             dirf = pkt[6]
             adr_hi = pkt[9]
             loco_addr = (adr_hi << 7) | adr_lo
-
-            status_code = (stat >> 4) & 0x03
-            status_map = {0: "Free", 1: "Common", 2: "Idle", 3: "In-Use"}
-            status_str = status_map[status_code]
-
-            consist_code = (stat >> 6) & 0x01
-            consist_top = (stat >> 3) & 0x01
-            if consist_code and consist_top:
-                consist_str = "Mid-Consist"
-            elif consist_code:
-                consist_str = "Sub-Member"
-            elif consist_top:
-                consist_str = "TOP (MU)"
-            else:
-                consist_str = "None"
-
-            ss_bits = stat & 0x07
-            if ss_bits in (3, 7):
-                ss_str = "128"
-            elif ss_bits in (2, 6):
-                ss_str = "14"
-            else:
-                ss_str = "28"
+            status_str, consist_str, ss_str = self._decode_slot_stat(stat)
 
             is_alert = False
-            if slot in self.slots:
+            if not is_write and slot in self.slots:
                 self.slots[slot] = SlotState(
                     slot=slot,
                     address=loco_addr,
@@ -211,10 +310,79 @@ class LocoNetDecoder:
                 is_alert = True
                 self.alerts.insert(0, f"[{ts}] High Slot Usage: {self.active_slot_count}/20 DCS52 slots active")
 
-            summary = f"Slot {slot} Data: Loco {loco_addr} [{status_str}, {ss_str}-step, MU={consist_str}]"
+            verb = "Write Slot" if is_write else "Slot"
+            summary = f"{verb} {slot} Data: Loco {loco_addr} [{status_str}, {ss_str}-step, MU={consist_str}]"
             return PacketEvent(ts, "L2-LocoNet", "SLOT", str(loco_addr), summary, raw_hex, is_alert=is_alert)
 
+        # NMRA DCC Immediate Packet (0xED) - F9-F28, Ops-Mode CV writes, Signal Aspects
+        if op == 0xED and len(pkt) >= 11:
+            return self._decode_imm_packet(ts, pkt, raw_hex)
+
         return PacketEvent(ts, "L2-LocoNet", "OTHER", "-", f"Opcode 0x{op:02X} ({len(pkt)} bytes)", raw_hex, is_idle=True)
+
+    @staticmethod
+    def _decode_slot_stat(stat: int) -> tuple:
+        status_map = {0: "Free", 1: "Common", 2: "Idle", 3: "In-Use"}
+        status_str = status_map[(stat >> 4) & 0x03]
+
+        consist_code = (stat >> 6) & 0x01
+        consist_top = (stat >> 3) & 0x01
+        if consist_code and consist_top:
+            consist_str = "Mid-Consist"
+        elif consist_code:
+            consist_str = "Sub-Member"
+        elif consist_top:
+            consist_str = "TOP (MU)"
+        else:
+            consist_str = "None"
+
+        ss_bits = stat & 0x07
+        if ss_bits in (3, 7):
+            ss_str = "128"
+        elif ss_bits in (2, 6):
+            ss_str = "14"
+        else:
+            ss_str = "28"
+        return status_str, consist_str, ss_str
+
+    @staticmethod
+    def _decode_imm_packet(ts: str, pkt: bytes, raw_hex: str) -> PacketEvent:
+        reps, dhi = pkt[3], pkt[4]
+        n_bytes = min(max(reps & 0x0F, 1), 5)
+        dcc = [pkt[5 + i] | (0x80 if (dhi & (1 << i)) else 0) for i in range(n_bytes)]
+        dcc_hex = " ".join(f"{b:02X}" for b in dcc)
+
+        addr_str = "-"
+        idx = 0
+        if dcc[0] < 128:
+            addr_str = str(dcc[0])
+            idx = 1
+        elif 192 <= dcc[0] <= 231 and len(dcc) >= 2:
+            addr_str = str(((dcc[0] & 0x3F) << 8) | dcc[1])
+            idx = 2
+
+        desc = "NMRA Packet"
+        if idx < len(dcc):
+            cmd = dcc[idx]
+            if 0xA0 <= cmd <= 0xAF:
+                funcs = [f"F{9 + i}" for i in range(4) if (cmd & (1 << i))]
+                desc = f"Functions {' '.join(funcs) or 'F9-F12 Off'}"
+            elif cmd == 0xDE and idx + 1 < len(dcc):
+                val = dcc[idx + 1]
+                funcs = [f"F{13 + i}" for i in range(8) if (val & (1 << i))]
+                desc = f"Functions {' '.join(funcs) or 'F13-F20 Off'}"
+            elif cmd == 0xDF and idx + 1 < len(dcc):
+                val = dcc[idx + 1]
+                funcs = [f"F{21 + i}" for i in range(8) if (val & (1 << i))]
+                desc = f"Functions {' '.join(funcs) or 'F21-F28 Off'}"
+            elif 0xEC <= cmd <= 0xEF and idx + 2 < len(dcc):
+                cv = ((cmd & 0x03) << 8 | dcc[idx + 1]) + 1
+                desc = f"Ops-Mode CV {cv} = {dcc[idx + 2]}"
+
+        return PacketEvent(
+            ts, "L2-LocoNet", "IMM_DCC", addr_str,
+            f"DCC Immediate: {desc} [{dcc_hex}]", raw_hex
+        )
 
     def _slot_addr_str(self, slot: int) -> str:
         if slot in self.slots and self.slots[slot].address > 0:

@@ -27,6 +27,10 @@ class AppConfig:
 
     # Logging & Display
     log_dir: str = str(APP_DIR / "logs")
+    log_level: str = "verbose"          # "off", "alerts", "normal", or "verbose"
+    max_log_messages: int = 2000        # Auto-reset event log after N messages
+    auto_export_on_reset: bool = False  # Auto-save CSV before resetting at max_log_messages
+    max_log_file_mb: float = 10.0       # Max size (MB) per exported log file / logs folder cap
     hide_idle_traffic: bool = False
     address_filter: str = ""
 

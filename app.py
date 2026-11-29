@@ -96,17 +96,48 @@ class SnifferApp:
         ev = self.decoder.decode(pkt)
         self._append_event(ev)
 
-    def _append_event(self, ev: PacketEvent) -> None:
-        if self.paused:
-            return
-        self.events.insert(0, ev)
-        if len(self.events) > 1000:
-            self.events = self.events[:1000]
+    def _should_log(self, ev: PacketEvent) -> bool:
+        lvl = self.cfg.log_level
+        if lvl == "off":
+            return False
+        if lvl == "alerts":
+            return ev.is_alert or ev.event_type in ("ERROR", "ALERT", "POWER")
+        if lvl == "normal":
+            return not ev.is_idle
+        return True
 
-    def export_logs(self, fmt: str) -> None:
+    def reset_log(self, auto_export: bool = False) -> None:
+        if auto_export and self.events:
+            self.export_logs("csv", notify=False)
+        self.events.clear()
+
+    def _append_event(self, ev: PacketEvent) -> None:
+        if self.paused or not self._should_log(ev):
+            return
+        limit = max(100, int(self.cfg.max_log_messages))
+        if len(self.events) >= limit:
+            self.reset_log(auto_export=self.cfg.auto_export_on_reset)
+        self.events.insert(0, ev)
+
+    def _enforce_disk_cap(self, out_dir: Path, max_bytes: int) -> None:
+        files = sorted(
+            (p for p in out_dir.glob("dcc_session_*") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+        )
+        total = sum(p.stat().st_size for p in files)
+        while files and total > max_bytes:
+            oldest = files.pop(0)
+            total -= oldest.stat().st_size
+            oldest.unlink(missing_ok=True)
+
+    def export_logs(self, fmt: str, notify: bool = True) -> None:
         out_dir = Path(self.cfg.log_dir) if self.cfg.log_dir else (APP_DIR / "logs")
         out_dir.mkdir(parents=True, exist_ok=True)
+        max_bytes = max(1, int(float(self.cfg.max_log_file_mb) * 1024 * 1024))
+        self._enforce_disk_cap(out_dir, max_bytes)
+
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+        events_to_write = list(reversed(self.events))
         if fmt == "csv":
             path = out_dir / f"dcc_session_{stamp}.csv"
             with path.open("w", newline="", encoding="utf-8") as f:
@@ -114,14 +145,21 @@ class SnifferApp:
                     f, fieldnames=["timestamp", "layer", "event_type", "address", "summary", "raw_hex", "is_alert"]
                 )
                 writer.writeheader()
-                for ev in reversed(self.events):
+                for ev in events_to_write:
+                    if f.tell() >= max_bytes:
+                        break
                     row = asdict(ev)
                     row.pop("is_idle", None)
                     writer.writerow(row)
         else:
             path = out_dir / f"dcc_session_{stamp}.json"
-            path.write_text(json.dumps([asdict(e) for e in reversed(self.events)], indent=2), encoding="utf-8")
-        ui.notify(f"Saved {len(self.events)} events to {path}", type="positive")
+            payload = json.dumps([asdict(e) for e in events_to_write], indent=2)
+            while len(payload.encode("utf-8")) > max_bytes and len(events_to_write) > 1:
+                events_to_write = events_to_write[len(events_to_write) // 4 :]
+                payload = json.dumps([asdict(e) for e in events_to_write], indent=2)
+            path.write_text(payload, encoding="utf-8")
+        if notify:
+            ui.notify(f"Saved {len(events_to_write)} events to {path}", type="positive")
 
     @staticmethod
     def list_com_ports() -> List[str]:
@@ -179,6 +217,22 @@ def main_page() -> None:
         ssid_note = ui.input("LNWI SSID Note (Reference Only)", value=app_state.cfg.lnwi_ssid_note).classes("w-full")
         log_dir_input = ui.input("Log Export Folder", value=app_state.cfg.log_dir).classes("w-full")
 
+        ui.separator().classes("my-2")
+        log_level_select = ui.select(
+            options={
+                "verbose": "Verbose (All Packets)",
+                "normal": "Normal (Skip Idle / ACK Noise)",
+                "alerts": "Alerts & Power Only",
+                "off": "Off (Disable Logging)",
+            },
+            value=app_state.cfg.log_level,
+            label="Logging Verbosity",
+        ).classes("w-full")
+        with ui.row().classes("w-full gap-2 items-center"):
+            max_msgs_input = ui.number("Auto-Reset After (Messages)", value=app_state.cfg.max_log_messages, min=100, format="%.0f").classes("flex-1")
+            max_mb_input = ui.number("Max Log Disk Cap (MB)", value=app_state.cfg.max_log_file_mb, min=1, format="%.1f").classes("w-44")
+        auto_export_switch = ui.switch("Auto-save CSV before auto-reset", value=app_state.cfg.auto_export_on_reset)
+
         def save_and_close() -> None:
             app_state.cfg.l2_mode = mode_select.value
             app_state.cfg.com_port = com_select.value
@@ -191,6 +245,10 @@ def main_page() -> None:
             app_state.cfg.withrottle_port = int(wt_port.value)
             app_state.cfg.lnwi_ssid_note = ssid_note.value.strip()
             app_state.cfg.log_dir = log_dir_input.value.strip() or str(APP_DIR / "logs")
+            app_state.cfg.log_level = log_level_select.value
+            app_state.cfg.max_log_messages = max(100, int(max_msgs_input.value or 2000))
+            app_state.cfg.max_log_file_mb = max(1.0, float(max_mb_input.value or 10.0))
+            app_state.cfg.auto_export_on_reset = bool(auto_export_switch.value)
             save_config(app_state.cfg)
             setup_dialog.close()
             app_state.start_capture()
