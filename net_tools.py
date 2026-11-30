@@ -174,15 +174,40 @@ def parse_scan(text: str) -> List[Dict[str, Any]]:
     return out
 
 
+def explain_empty_scan(raw: str, code: int) -> str:
+    """Turn an empty `netsh wlan show networks` result into something the user can act on."""
+    low = (raw or "").lower()
+    if "location" in low or "permission" in low or "elevation" in low:
+        return ("Windows blocked the scan: Wi-Fi scanning needs Location access. Open Settings > Privacy & security > "
+                "Location, turn on Location services and 'Let desktop apps access your location', then scan again. "
+                f"(netsh said: {raw.strip()[:160]})")
+    if "wlan autoconfig" in low or "not running" in low:
+        return "The Windows 'WLAN AutoConfig' service is not running, so Wi-Fi cannot be scanned."
+    if "no wireless interface" in low or "no wireless" in low or "there is no" in low:
+        return "Windows reports no Wi-Fi adapter on this PC (or Wi-Fi is turned off / airplane mode)."
+    if not raw.strip():
+        return f"The scan returned nothing (netsh exit code {code}). Check that Wi-Fi is switched on."
+    return ("No networks were listed. Wi-Fi may be off, or this adapter is mid-scan - wait a few seconds and press Scan "
+            f"again. (netsh said: {raw.strip()[:160]})")
+
+
 def scan_wifi(interface: str = "") -> Tuple[List[Dict[str, Any]], str]:
+    """Scan for Wi-Fi networks. Returns (networks, problem); `problem` is non-empty whenever nothing was found."""
     cmd = ["netsh", "wlan", "show", "networks", "mode=bssid"]
     if interface:
         cmd.append(f"interface={interface}")
     code, out = _run(cmd, timeout=20)
     nets = parse_scan(out)
-    if not nets and code != 0:
-        log.warning("WIFI scan failed (interface=%s): %s", interface or "any", out.strip()[:200])
-        return [], out.strip()[:200] or "Scan failed"
+    if not nets and interface:                       # adapter name rejected? retry without it
+        code2, out2 = _run(["netsh", "wlan", "show", "networks", "mode=bssid"], timeout=20)
+        nets2 = parse_scan(out2)
+        if nets2:
+            code, out, nets = code2, out2, nets2
+    if not nets:
+        msg = explain_empty_scan(out, code)
+        log.warning("WIFI scan found nothing (interface=%s, exit=%s): %s | raw=%r", interface or "any", code, msg,
+                    out.strip()[:500])
+        return [], msg
     log.info("WIFI scan (interface=%s): %d network(s): %s", interface or "any", len(nets),
              ", ".join(f'{n["ssid"]}@{n["signal"]}%' for n in nets[:12]))
     return nets, ""

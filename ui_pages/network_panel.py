@@ -1,4 +1,6 @@
 """Layer 3 setup: PC network status (Ethernet / Wi-Fi 1 / Wi-Fi 2), Wi-Fi scan and join."""
+import os
+
 from nicegui import run, ui
 
 import net_tools
@@ -122,6 +124,22 @@ def build(lnwi_ssid_hint=None, host_input=None, port_input=None, is_open=None) -
         net_table = ui.table(columns=net_columns, rows=[], row_key="ssid", selection="single") \
             .props("dense flat").classes("w-full")
         scan_msg = ui.label("").classes("text-xs text-slate-400")
+
+        with ui.dialog() as no_nets_dialog, ui.card().classes("w-[460px] max-w-full"):
+            with ui.row().classes("items-center gap-2"):
+                ui.icon("wifi_off", color="warning", size="md")
+                ui.label("No Wi-Fi networks found").classes("text-lg font-bold")
+            no_nets_msg = ui.label("").classes("text-sm whitespace-pre-wrap")
+            with ui.row().classes("w-full justify-end gap-2"):
+                loc_btn = ui.button("Open Location settings", icon="location_on",
+                                    on_click=lambda: open_location_settings()).props("outline")
+                ui.button("OK", on_click=no_nets_dialog.close)
+
+        def open_location_settings() -> None:
+            try:
+                os.startfile("ms-settings:privacy-location")      # type: ignore[attr-defined]  (opens on this PC)
+            except Exception:
+                ui.notify("Open Settings > Privacy & security > Location manually.", type="warning")
         with ui.row().classes("w-full items-center gap-2"):
             pw = ui.input("Password (if required)", password=True, password_toggle_button=True).classes("flex-1")
             join_btn = ui.button("Join selected network", icon="login").props("dense color=primary")
@@ -134,7 +152,12 @@ def build(lnwi_ssid_hint=None, host_input=None, port_input=None, is_open=None) -
             net_table.rows = rows
             net_table.selected = []
             net_table.update()
+            if not rows:
+                no_nets_msg.set_text(err or "No networks were listed. Check that Wi-Fi is switched on and try again.")
+                loc_btn.set_visibility("location" in (err or "").lower() and hasattr(os, "startfile"))
+                no_nets_dialog.open()
             lnwi = [r["ssid"] for r in rows if hint and r["ssid"].lower().startswith(hint)]
+            scan_msg.classes(replace="text-xs " + ("text-amber-400" if err else "text-slate-400"))
             scan_msg.set_text(err or f"{len(rows)} network(s) found." + (f" LNWI candidate(s): {', '.join(lnwi)}" if lnwi else ""))
 
         async def join() -> None:

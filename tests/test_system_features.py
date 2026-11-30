@@ -128,6 +128,25 @@ class NetToolsTests(unittest.TestCase):
         self.assertIn("connectionmode=manual", run.call_args[0][0])
 
 
+class ScanDiagnosticsTests(unittest.TestCase):
+    def test_location_block_is_explained(self):
+        msg = net_tools.explain_empty_scan("Network shell commands need location permission to access WLAN information.", 0)
+        self.assertIn("Location", msg)
+
+    def test_empty_scan_returns_problem_text_not_silence(self):
+        with mock.patch.object(net_tools, "_run", return_value=(0, "")):
+            nets, err = net_tools.scan_wifi("Wi-Fi")
+        self.assertEqual(nets, [])
+        self.assertTrue(err)
+
+    def test_retries_without_interface_name(self):
+        outs = [(1, "The wireless interface name is invalid"), (0, NETSH_SCAN)]
+        with mock.patch.object(net_tools, "_run", side_effect=lambda c, timeout=15.0: outs.pop(0)):
+            nets, err = net_tools.scan_wifi("Bad Name")
+        self.assertEqual(len(nets), 2)
+        self.assertEqual(err, "")
+
+
 class LnwiStatusTests(unittest.TestCase):
     @staticmethod
     def WIFI(ssid, ips):
