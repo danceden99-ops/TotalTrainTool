@@ -26,9 +26,16 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt pyinstaller
 
+      - name: Write private keys (from repository secret)
+        shell: bash
+        env:
+          STATICFORMS_API_KEY: ${{ secrets.STATICFORMS_API_KEY }}
+        run: |
+          printf 'STATICFORMS_API_KEY = "%s"\n' "$STATICFORMS_API_KEY" > _secrets.py
+
       - name: Build TotalTrainTool.exe
         run: |
-          pyinstaller --onefile --name TotalTrainTool --collect-all nicegui --clean app.py
+          pyinstaller --onefile --name TotalTrainTool --collect-all nicegui --hidden-import _secrets --collect-submodules pystray --clean app.py
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2

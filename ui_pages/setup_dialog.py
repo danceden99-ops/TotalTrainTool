@@ -1,8 +1,10 @@
 """Setup dialog, split into Connection / Alerts & Sound / Roster / Logging sections."""
 from nicegui import ui
 
+import winstart
 from config import APP_DIR, save_config
 from roster_loader import Roster, autodetect_roster_paths
+from ui_pages import network_panel
 from ui_pages.common import build_roster_browser_dialog
 
 
@@ -25,12 +27,14 @@ def build(app, on_run_wizard=None):
             t_alert = ui.tab("Alerts & Sound")
             t_roster = ui.tab("Roster")
             t_log = ui.tab("Logging")
+            t_sys = ui.tab("System")
 
         with ui.tab_panels(tabs, value=t_conn).classes("w-full"):
             # ------------------------------------------------------------ connection
             with ui.tab_panel(t_conn).classes("gap-2"):
                 mode_select = ui.select(
                     options={
+                        "disabled": "Disabled (no Layer 2 source - select one to start)",
                         "direct_usb": "Direct DCS52 USB (COM Port)",
                         "loconet_over_tcp": "JMRI LocoNetOverTcp (TCP Socket)",
                         "simulator": "Offline Simulator (Test Mode)",
@@ -69,6 +73,7 @@ def build(app, on_run_wizard=None):
                                           min=0, format="%.0f").classes("flex-1")
                     dev_limit = ui.number("LNWI device limit", value=cfg.lnwi_device_limit, min=1,
                                           format="%.0f").classes("w-40")
+                network_panel.build(ssid_note, wt_host, wt_port, lambda: dialog.value)
 
             # ------------------------------------------------------------ alerts
             with ui.tab_panel(t_alert).classes("gap-2"):
@@ -173,7 +178,34 @@ def build(app, on_run_wizard=None):
                 ui.label("Writes dcc_stream_<date>.csv and dcc_alertlog_<date>.csv, rotated by size and trimmed to the disk "
                          "cap above (oldest first). If the folder is cloud-synced (Google Drive), the sync client will "
                          "re-upload the growing file; a local folder avoids that.").classes("text-xs text-slate-400")
+                max_csv = ui.number("Max stored CSV size (MB) for dcc_stream / dcc_alert files (0 = no limit)",
+                                    value=cfg.max_csv_storage_mb, min=0, format="%.0f").classes("w-full")
+                ui.label("Checked every few minutes. When the files in the log folder exceed this, you are alerted and "
+                         "asked before the oldest files are deleted (see Housekeeping). While a limit is set, nothing "
+                         "is deleted automatically.").classes("text-xs text-slate-400")
                 max_alerts = ui.number("Alert history size", value=cfg.max_alerts, min=50, format="%.0f").classes("w-44")
+
+            # ------------------------------------------------------------ system (Windows integration)
+            with ui.tab_panel(t_sys).classes("gap-2"):
+                try:
+                    import pystray  # noqa: F401
+                    from PIL import Image  # noqa: F401
+                    tray_ok = True
+                except Exception:
+                    tray_ok = False
+                tray_sw = ui.switch("Run as a Windows tray app (takes effect the next time TotalTrainTool starts)",
+                                    value=cfg.run_as_tray)
+                ui.label("The tray icon runs the web server in the background and shows status: RED = Layer 2 not "
+                         "connected, YELLOW = Layer 2 OK but Layer 3 or roster missing, GREEN = Layer 2, Layer 3 and "
+                         "roster all good. Double-click opens the web interface; right-click for Start/Stop server, "
+                         "Open configuration folder and Quit. The icon is pinned to the taskbar tray area by default "
+                         "(Windows 11, packaged .exe).").classes("text-xs text-slate-400")
+                if not tray_ok:
+                    ui.label("Tray mode needs the 'pystray' and 'Pillow' packages (pip install pystray pillow). "
+                             "Until they are installed the app starts normally.").classes("text-xs text-amber-400")
+                boot_sw = ui.switch("Start TotalTrainTool when I sign in to Windows", value=winstart.is_boot_enabled())
+                ui.label("Off by default. Adds / removes a per-user startup entry; no administrator rights needed.") \
+                    .classes("text-xs text-slate-400")
 
         def save_and_close() -> None:
             cfg.l2_mode = mode_select.value
@@ -213,7 +245,13 @@ def build(app, on_run_wizard=None):
             cfg.max_log_messages = max(100, _num(max_msgs, 2000, int))
             cfg.max_log_file_mb = max(1.0, _num(max_mb, 10.0))
             cfg.auto_export_on_reset = bool(auto_export.value)
+            cfg.max_csv_storage_mb = max(0.0, _num(max_csv, cfg.max_csv_storage_mb))
             cfg.max_alerts = max(50, _num(max_alerts, cfg.max_alerts, int))
+
+            cfg.run_as_tray = bool(tray_sw.value)
+            cfg.run_at_boot = bool(boot_sw.value)
+            if not winstart.set_boot(cfg.run_at_boot) and cfg.run_at_boot:
+                ui.notify("Could not change the Windows startup entry.", type="warning")
 
             save_config(cfg)
             app.set_continuous_logging(bool(cont_log.value))
@@ -221,6 +259,7 @@ def build(app, on_run_wizard=None):
             app.engine.log.collapse_s = cfg.alert_collapse_s
             dialog.close()
             app.reload_roster()
+            app.check_csv_limit(force=True)
             app.start_capture()
 
         with ui.row().classes("w-full justify-between items-center mt-3"):

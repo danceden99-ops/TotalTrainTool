@@ -1,2 +1,4 @@
 nicegui>=2.0.0
 pyserial>=3.5
+pystray>=0.19
+pillow>=10.0

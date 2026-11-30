@@ -18,7 +18,22 @@ from version import __version__
 
 STATICFORMS_URL = "https://api.staticforms.dev/submit"
 STATICFORMS_HOST = "api.staticforms.dev"
-STATICFORMS_API_KEY = "sf_836594ff910506a1b44c0f3f"
+
+
+def _load_api_key() -> str:
+    """Key comes from the TTT_STATICFORMS_KEY env var or a git-ignored _secrets.py (never committed)."""
+    import os
+    key = os.environ.get("TTT_STATICFORMS_KEY", "").strip()
+    if key:
+        return key
+    try:
+        from _secrets import STATICFORMS_API_KEY as file_key  # type: ignore
+        return str(file_key).strip()
+    except Exception:
+        return ""
+
+
+STATICFORMS_API_KEY = _load_api_key()
 STATICFORMS_SUBJECT = "mr mass submission"
 
 # Free tier limit is 4.5 MB; keep zip under ~4.3 MB to leave room for multipart framing & text fields.
@@ -319,6 +334,8 @@ def submit_logs_to_staticforms(
     timeout: float = 30.0,
 ) -> Tuple[bool, str]:
     """POST the zipped logs and metadata to staticforms.dev."""
+    if not api_key:
+        return False, "Log submission is not configured in this build (no staticforms key)."
     msg_lines = [
         f"TotalTrainTool v{__version__} Log Submission",
         f"Submitted: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",

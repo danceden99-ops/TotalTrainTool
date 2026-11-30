@@ -12,7 +12,7 @@ CONFIG_FILE = APP_DIR / "sniffer_config.json"
 @dataclass
 class AppConfig:
     # Layer 2 (LocoNet) settings
-    l2_mode: str = "simulator"  # "direct_usb", "loconet_over_tcp", or "simulator"
+    l2_mode: str = "disabled"   # "disabled" (default), "direct_usb", "loconet_over_tcp", or "simulator"
     com_port: str = "COM3"
     baud_rate: int = 57600
     rtscts: bool = True
@@ -36,6 +36,12 @@ class AppConfig:
     hide_idle_traffic: bool = False
     address_filter: str = ""
     continuous_logging: bool = False    # Append every logged event and alert to daily files as they arrive
+
+    max_csv_storage_mb: float = 100.0   # Stored dcc_stream/dcc_alertlog/dcc_alerts CSVs; asks before deleting (0 = no limit)
+
+    # --- Release 2.x: system integration (Windows) ---
+    run_as_tray: bool = False           # Launch as a system-tray app supervising the web server
+    run_at_boot: bool = False           # Start with Windows (HKCU Run key); off by default
 
     # --- Release 2.x: user interface ---
     ui_mode: str = "technician"         # "operator" hides DIAGNOSE / FLEET navigation groups

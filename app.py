@@ -4,10 +4,26 @@ import csv
 import json
 import logging
 import multiprocessing
+import sys
+import time
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
+
+
+# Tray mode: when "Run as tray app" is enabled, the tray supervisor launches the web server as a child
+# (`--server`) and this process becomes just the tray icon. Must run before the heavy imports below.
+if __name__ == "__main__" and "--server" not in sys.argv and "--no-tray" not in sys.argv:
+    try:
+        from config import load_config as _early_cfg
+        _tray = _early_cfg().run_as_tray
+    except Exception:
+        _tray = False
+    if _tray:
+        import tray_app
+        if tray_app.run():
+            sys.exit(0)
 
 import serial.tools.list_ports
 from fastapi.responses import FileResponse, Response
@@ -16,6 +32,7 @@ from nicegui import app, ui
 import pwa
 
 from config import APP_DIR, CONFIG_FILE, AppConfig, load_config, save_config
+import housekeeping
 from diagnostics import DiagnosticsEngine
 from loconet_decoder import LocoNetDecoder, PacketEvent
 from log_submitter import init_program_logger, log_program_event
@@ -29,6 +46,7 @@ from transports import (
 )
 from ui_pages import (
     alerts_page,
+    housekeeping_page,
     layout_view,
     locos,
     network,
@@ -43,6 +61,7 @@ from ui_pages.common import SEV_BADGE, SEV_RANK, Shell
 from version import __version__
 
 log = logging.getLogger("totaltraintool")
+CSV_CHECK_S = 300.0          # how often stored CSV size is compared with the user's limit
 
 
 class SnifferApp:
@@ -58,6 +77,7 @@ class SnifferApp:
             cap_fn=lambda: int(float(self.cfg.max_log_file_mb) * 1024 * 1024),
             on_error=self._logging_failed,
         )
+        self.stream_logger.auto_trim_fn = lambda: float(self.cfg.max_csv_storage_mb or 0) <= 0
         self.stream_logger.set_enabled(self.cfg.continuous_logging)
         self.engine.log.listener = self.stream_logger.write_alert
         self.events: List[PacketEvent] = []
@@ -66,12 +86,15 @@ class SnifferApp:
         self.err_count = 0
         self.l2_transport = None
         self.l3_monitor: Optional[WiThrottlePassiveMonitor] = None
-        self.l2_status = "Simulator" if self.cfg.l2_mode == "simulator" else "Disconnected"
+        self.l2_status = self._idle_l2_status()
         self.l3_metrics = {
             "status": "Disabled", "server_version": "-", "server_type": "-",
             "heartbeat_sec": "-", "track_power": "-", "latency_ms": "-", "rejected": False,
         }
         self._bg_task: Optional[asyncio.Task] = None
+        self.csv_over: dict = {}                 # set while stored CSVs exceed the user's limit
+        self.csv_snooze_until = 0.0
+        self._csv_checked = 0.0
         init_program_logger(self._log_dir())
         log_program_event("PROGRAM START", self.cfg, self.l2_status, self.l3_metrics)
         self.reload_roster()
@@ -117,8 +140,38 @@ class SnifferApp:
                 await asyncio.sleep(0.5)
                 self._safe(self.engine.tick)
                 self._safe(self.stream_logger.tick)
+                self._safe(self.check_csv_limit)
 
         self._bg_task = asyncio.create_task(_loop())
+
+    def check_csv_limit(self, force: bool = False) -> None:
+        """Every few minutes: compare stored CSV size with the user's limit; raise an alert and flag a prompt."""
+        now = time.monotonic()
+        if not force and now - self._csv_checked < CSV_CHECK_S:
+            return
+        self._csv_checked = now
+        limit_mb = float(self.cfg.max_csv_storage_mb or 0)
+        if limit_mb <= 0:
+            self.csv_over = {}
+            return
+        limit = int(limit_mb * 1048576)
+        rows = housekeeping.list_files(self._log_dir(), protect=self.stream_logger.open_files())
+        used = housekeeping.csv_usage(rows)
+        if used <= limit:
+            if self.csv_over:
+                log.info("HOUSEKEEPING stored CSV size back within limit (%s of %s)",
+                         housekeeping.fmt_size(used), housekeeping.fmt_size(limit))
+            self.csv_over = {}
+            return
+        plan = housekeeping.plan_trim(rows, limit)
+        was = bool(self.csv_over)
+        self.csv_over = {"used": used, "limit": limit, "plan": [r["name"] for r in plan],
+                         "plan_bytes": sum(r["size"] for r in plan)}
+        msg = (f"Stored log CSV files use {housekeeping.fmt_size(used)}, over your {housekeeping.fmt_size(limit)} limit. "
+               f"Open Housekeeping to delete the oldest {len(plan)} file(s).")
+        self.engine.log.add("warning", "logging", "csv:limit", msg)
+        if not was:
+            log.warning("HOUSEKEEPING %s", msg)
 
     @staticmethod
     def _safe(fn, *args) -> None:
@@ -134,8 +187,11 @@ class SnifferApp:
         loop = asyncio.get_running_loop()
         self.engine.reset_session()
 
-        self._set_l2_status("Simulator" if self.cfg.l2_mode == "simulator" else "Disconnected")
-        if self.cfg.l2_mode == "direct_usb":
+        self._set_l2_status(self._idle_l2_status())
+        if self.cfg.l2_mode not in ("direct_usb", "loconet_over_tcp", "simulator"):
+            # Default / unknown: nothing is captured until the user explicitly picks a Layer 2 source.
+            self.l2_transport = None
+        elif self.cfg.l2_mode == "direct_usb":
             self.l2_transport = DirectUSBTransport(
                 port=self.cfg.com_port, baud=int(self.cfg.baud_rate), rtscts=self.cfg.rtscts,
                 on_packet=self._handle_l2_packet, on_status=self._set_l2_status, loop=loop,
@@ -149,7 +205,8 @@ class SnifferApp:
             self.l2_transport = SimulatorTransport(
                 on_packet=self._handle_l2_packet, on_status=self._set_l2_status,
             )
-        self.l2_transport.start()
+        if self.l2_transport:
+            self.l2_transport.start()
         log.info("Capture started: mode=%s, l3_enabled=%s", self.cfg.l2_mode, self.cfg.l3_enabled)
 
         if self.cfg.l3_enabled:
@@ -162,7 +219,12 @@ class SnifferApp:
         else:
             self._set_l3_metrics({**self.l3_metrics, "status": "Disabled (enable in Setup)", "rejected": False})
 
-        ui.notify("Passive capture started", type="positive")
+        if self.l2_transport is None:
+            ui.notify("Layer 2 source is DISABLED - open Setup and choose Simulator, USB or TCP.", type="warning")
+        elif self.cfg.l2_mode == "simulator":
+            ui.notify("SIMULATOR running: scripted test traffic, not your layout.", type="warning")
+        else:
+            ui.notify("Passive capture started", type="positive")
 
     def stop_capture(self) -> None:
         if self.l2_transport:
@@ -171,17 +233,40 @@ class SnifferApp:
         if self.l3_monitor:
             self.l3_monitor.stop()
             self.l3_monitor = None
-        if self.cfg.l2_mode == "simulator":
-            self.l2_status = "Simulator"
+        self.l2_status = self._idle_l2_status()
         log.info("Capture stopped")
+
+    def _idle_l2_status(self) -> str:
+        if self.cfg.l2_mode == "simulator":
+            return "Simulator"
+        if self.cfg.l2_mode in ("direct_usb", "loconet_over_tcp"):
+            return "Disconnected"
+        return "Disabled"
 
     def _set_l2_status(self, status: str) -> None:
         if status == "Disconnected" and self.cfg.l2_mode == "simulator":
             self.l2_status = "Simulator"
+        elif self.cfg.l2_mode not in ("direct_usb", "loconet_over_tcp", "simulator"):
+            self.l2_status = "Disabled"
         else:
             self.l2_status = status
 
+    def status_summary(self) -> dict:
+        """Compact health summary (used by the tray icon and /api/status)."""
+        l2 = self.l2_status
+        l3 = str(self.l3_metrics.get("status", ""))
+        return {
+            "version": __version__,
+            "l2": l2, "l2_ok": l2.startswith("Connected"),
+            "l3": l3 if self.cfg.l3_enabled else "Off", "l3_ok": bool(self.cfg.l3_enabled and l3.startswith("Connected")),
+            "roster": int(self.roster.count), "roster_ok": self.roster.count > 0,
+        }
+
     def _set_l3_metrics(self, metrics: dict) -> None:
+        prev = self.l3_metrics.get("status")
+        if metrics.get("status") != prev:
+            log.info("L3 WiThrottle %s:%s status: %s -> %s%s", self.cfg.withrottle_host, self.cfg.withrottle_port,
+                     prev, metrics.get("status"), " (REJECTED by server)" if metrics.get("rejected") else "")
         self.l3_metrics = dict(metrics)
         self._safe(self.engine.on_l3_metrics, self.l3_metrics)
 
@@ -228,6 +313,8 @@ class SnifferApp:
         self.version += 1
 
     def _enforce_disk_cap(self, out_dir: Path, max_bytes: int) -> None:
+        if not self.stream_logger.auto_trim_fn():
+            return                          # the user's CSV limit is set: ask first, never delete silently
         enforce_disk_cap(out_dir, max_bytes, protect=self.stream_logger.open_files())
 
     def export_logs(self, fmt: str, notify: bool = True) -> None:
@@ -292,6 +379,12 @@ def roster_image(addr: int):
 pwa.register_routes(app)          # /manifest.webmanifest and the home-screen icons
 
 
+@app.get("/api/status")
+def api_status():
+    """Read-only health summary polled by the tray app. Contains no layout data."""
+    return app_state.status_summary()
+
+
 @app.on_startup
 async def _startup() -> None:
     app_state.start_background()
@@ -307,10 +400,11 @@ NAV = [
                         ("layout", "Layout", "grid_view"), ("alerts", "Alerts", "notifications")]),
     ("DIAGNOSE", True, [("network", "WiThrottle", "wifi"), ("stream", "Stream", "list_alt")]),
     ("FLEET", True, [("roster", "Roster", "badge")]),
+    ("SYSTEM", True, [("housekeeping", "Housekeeping", "cleaning_services")]),
 ]
 BUILDERS = {
     "overview": overview, "locos": locos, "layout": layout_view, "alerts": alerts_page,
-    "network": network, "stream": stream, "roster": roster_page,
+    "network": network, "stream": stream, "roster": roster_page, "housekeeping": housekeeping_page,
 }
 
 
@@ -371,6 +465,20 @@ def main_page() -> None:
                 banner_lbl = ui.label("").classes("text-sm font-bold text-white flex-1 truncate")
                 ui.button("Acknowledge", on_click=lambda: ack_banner()).props("dense flat color=white no-caps")
             banner.set_visibility(False)
+            sim_banner = ui.row().classes("w-full items-center no-wrap bg-amber-800 rounded px-3 py-1")
+            with sim_banner:
+                ui.icon("science").classes("text-white")
+                ui.label("SIMULATOR ACTIVE - the traffic shown is scripted test data, NOT your layout.") \
+                    .classes("text-sm font-bold text-white flex-1")
+                ui.button("Setup", on_click=setup.open).props("dense flat color=white no-caps")
+            sim_banner.set_visibility(False)
+            off_banner = ui.row().classes("w-full items-center no-wrap bg-slate-700 rounded px-3 py-1")
+            with off_banner:
+                ui.icon("power_off").classes("text-white")
+                ui.label("Layer 2 is DISABLED - choose Simulator, Direct USB or JMRI TCP in Setup to start capturing.") \
+                    .classes("text-sm text-white flex-1")
+                ui.button("Setup", on_click=setup.open).props("dense flat color=white no-caps")
+            off_banner.set_visibility(False)
 
     # ------------------------------------------------------------------ navigation drawer
     nav_buttons = {}
@@ -414,7 +522,7 @@ def main_page() -> None:
                 refreshers[key] = module.build(st, shell)
 
     def navigate(page: str) -> None:
-        if st.cfg.ui_mode == "operator" and page in ("network", "stream", "roster"):
+        if st.cfg.ui_mode == "operator" and page in ("network", "stream", "roster", "housekeeping"):
             page = "overview"
         shell.page = page
         panels.set_value(page)
@@ -430,7 +538,7 @@ def main_page() -> None:
             for w in widgets:
                 w.set_visibility(technician or not tech_only)
         more_btn.set_visibility(technician)
-        if not technician and shell.page in ("network", "stream", "roster"):
+        if not technician and shell.page in ("network", "stream", "roster", "housekeeping"):
             navigate("overview")
 
     def set_mode(technician: bool) -> None:
@@ -456,10 +564,12 @@ def main_page() -> None:
     def refresh_header() -> None:
         d = st.decoder
         l2 = st.l2_status
-        l2_badge.set_text(f"L2: {l2}")
+        l2_badge.set_text("L2: SIMULATOR (not live)" if l2 == "Simulator" else f"L2: {l2}")
         l2_badge.props(
-            f"color={'green' if l2.startswith('Connected') else 'blue' if l2 == 'Simulator' else 'red' if 'Error' in l2 else 'grey'}"
+            f"color={'green' if l2.startswith('Connected') else 'orange' if l2 == 'Simulator' else 'red' if 'Error' in l2 else 'grey'}"
         )
+        sim_banner.set_visibility(l2 == "Simulator")
+        off_banner.set_visibility(l2 == "Disabled")
 
         l3 = st.l3_metrics.get("status", "Off")
         l3_badge.set_text("L3: Off" if not st.cfg.l3_enabled else f"L3: {l3[:28]}")
@@ -496,9 +606,57 @@ def main_page() -> None:
             if shell.sound_enabled and SEV_RANK.get(elog.sound_severity, 0) >= SEV_RANK.get(st.cfg.alert_sound_min_severity, 1):
                 ui.run_javascript(alerts_page.beep_js(elog.sound_severity))
 
+    # ------------------------------------------------------------------ stored-CSV limit prompt
+    with ui.dialog().props("persistent") as csv_dialog, ui.card().classes("w-[520px] max-w-full"):
+        with ui.row().classes("items-center gap-2"):
+            ui.icon("warning", color="warning", size="md")
+            ui.label("Stored log files exceed your limit").classes("text-lg font-bold")
+        csv_msg = ui.label("").classes("text-sm whitespace-pre-wrap")
+        with ui.row().classes("w-full justify-end gap-2 mt-2"):
+            ui.button("Remind me in 1 hour", on_click=lambda: csv_snooze(3600)).props("flat")
+            ui.button("Review files...", on_click=lambda: csv_snooze(3600, review=True)).props("outline")
+            csv_del_btn = ui.button("Delete oldest files", color="negative", icon="delete",
+                                    on_click=lambda: csv_delete_oldest())
+
+    def csv_snooze(seconds: float, review: bool = False) -> None:
+        st.csv_snooze_until = time.time() + seconds
+        csv_dialog.close()
+        if review:
+            navigate("housekeeping")
+
+    def csv_delete_oldest() -> None:
+        over = st.csv_over
+        if over:
+            rows = housekeeping.list_files(st._log_dir(), protect=st.stream_logger.open_files())
+            names = [r["name"] for r in housekeeping.plan_trim(rows, over["limit"])]
+            res = housekeeping.delete_files(st._log_dir(), names, protect=st.stream_logger.open_files())
+            ui.notify(f"Deleted {len(res['deleted'])} old log file(s)."
+                      + (f" {len(res['failed'])} could not be deleted." if res["failed"] else ""),
+                      type="warning" if res["failed"] else "positive")
+        csv_dialog.close()
+        st.check_csv_limit(force=True)
+
+    def check_csv_prompt() -> None:
+        over = st.csv_over
+        if not over:
+            if csv_dialog.value:
+                csv_dialog.close()
+            return
+        if csv_dialog.value or time.time() < st.csv_snooze_until:
+            return
+        n = len(over["plan"])
+        csv_msg.set_text(
+            f"The saved dcc_stream / dcc_alert CSV files use {housekeeping.fmt_size(over['used'])}; "
+            f"your limit is {housekeeping.fmt_size(over['limit'])}.\n\n"
+            + (f"Delete the oldest {n} file(s) ({housekeeping.fmt_size(over['plan_bytes'])}) to get back under the limit?"
+               if n else "Only files currently in use are left - stop continuous logging or raise the limit in Setup."))
+        csv_del_btn.set_visibility(n > 0)
+        csv_dialog.open()
+
     def tick() -> None:
         try:
             refresh_header()
+            check_csv_prompt()
             refreshers[shell.page]()
         except Exception:
             log.exception("UI refresh error")
@@ -510,4 +668,6 @@ def main_page() -> None:
 
 if __name__ in {"__main__", "__mp_main__"}:
     multiprocessing.freeze_support()
-    ui.run(host="0.0.0.0", port=8080, title=f"TotalTrainTool {__version__} (Passive)", reload=False)
+    _headless = "--server" in sys.argv or "--boot" in sys.argv     # tray / start-at-boot: don't pop a browser
+    ui.run(host="0.0.0.0", port=8080, title=f"TotalTrainTool {__version__} (Passive)", reload=False,
+           show=not _headless)

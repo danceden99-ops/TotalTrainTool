@@ -51,6 +51,7 @@ def build(app_state):
 
                 l2_mode = ui.radio(
                     {
+                        "disabled": "Disabled (decide later)",
                         "direct_usb": "Direct DCS52 USB (COM Port)",
                         "loconet_over_tcp": "JMRI LocoNetOverTcp (TCP Socket)",
                         "simulator": "Offline Simulator (Test Mode)",
@@ -311,7 +312,7 @@ def build(app_state):
             elif digitrax_ports:
                 l2_mode.value = "direct_usb"
             else:
-                l2_mode.value = "simulator"
+                l2_mode.value = "disabled"      # never silently fall back to scripted test traffic
             sync_l2_visibility()
 
             # --- Layer 3 discovery UI

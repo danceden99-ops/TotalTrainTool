@@ -124,6 +124,7 @@ class StreamLogger:
         self.min_part_bytes = 1024 * 1024
         self.part_bytes: Optional[int] = None        # explicit override (tests); normally cap/4, at least 1 MB
         self.enabled = False
+        self.auto_trim_fn: Callable[[], bool] = lambda: True   # False = never delete silently (user is asked)
         self.error = ""
         self._events = _DailyCsv("dcc_stream", EVENT_FIELDS)
         self._alerts = _DailyCsv("dcc_alertlog", ALERT_FIELDS)
@@ -152,6 +153,8 @@ class StreamLogger:
         return max(self.min_part_bytes, int(self.cap_fn()) // 4)
 
     def _after_open(self) -> None:
+        if not self.auto_trim_fn():
+            return
         try:
             enforce_disk_cap(Path(self.folder_fn()), int(self.cap_fn()), protect=self.open_files())
         except OSError:
