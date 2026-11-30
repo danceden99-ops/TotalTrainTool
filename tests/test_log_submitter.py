@@ -156,6 +156,56 @@ class LogSubmitterTests(unittest.TestCase):
         self.assertTrue(internet_ok2)
         self.assertFalse(lnwi_ok2)
 
+    def test_program_logger_writes_startup_and_submit_snapshot(self) -> None:
+        import logging
+        from types import SimpleNamespace
+
+        logger = logging.getLogger("totaltraintool")
+        old_handlers = list(logger.handlers)
+        for h in old_handlers:
+            logger.removeHandler(h)
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                cfg = SimpleNamespace(
+                    l2_mode="simulator",
+                    l3_enabled=True,
+                    withrottle_host="192.168.7.1",
+                    withrottle_port=12090,
+                    log_level="verbose",
+                    continuous_logging=True,
+                    auto_export_on_reset=True,
+                    max_log_file_mb=10.0,
+                    max_log_messages=2000,
+                    log_dir=str(d),
+                )
+                log_submitter.init_program_logger(d)
+                log_submitter.log_program_event(
+                    "PROGRAM START", cfg, "Simulator", {"status": "Disabled"}, 0, 0
+                )
+                log_submitter.log_program_event(
+                    "USER SUBMIT LOGS", cfg, "Connected (Simulator Mode)", {"status": "Connected"}, 42, 1
+                )
+
+                log_file = d / log_submitter.PROGRAM_LOG_FILENAME
+                self.assertTrue(log_file.exists())
+                text = log_file.read_text(encoding="utf-8")
+                self.assertIn("PROGRAM START", text)
+                self.assertIn("USER SUBMIT LOGS", text)
+                self.assertIn("App Version (GitHub Tag): v", text)
+                self.assertIn("OS / Windows Version:", text)
+                self.assertIn("Layer 2 Mode: simulator", text)
+                self.assertIn("Layer 3 Enabled: True | Status: Connected", text)
+                self.assertIn("Logging Config: level=verbose", text)
+
+                for h in list(logger.handlers):
+                    h.close()
+                    logger.removeHandler(h)
+        finally:
+            for h in old_handlers:
+                logger.addHandler(h)
+
 
 if __name__ == "__main__":
     unittest.main()

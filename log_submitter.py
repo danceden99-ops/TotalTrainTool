@@ -1,6 +1,8 @@
 """Package recent capture/log files + sanitized config into a <4.5 MB zip and submit via staticforms.dev."""
 import io
 import json
+import logging
+import platform
 import socket
 import urllib.error
 import urllib.request
@@ -8,6 +10,7 @@ import uuid
 import zipfile
 from dataclasses import asdict
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -22,6 +25,82 @@ STATICFORMS_SUBJECT = "mr mass submission"
 MAX_ZIP_BYTES = int(4.3 * 1024 * 1024)
 CAPTURE_EXTENSIONS = {".csv", ".json", ".log", ".txt"}
 SENSITIVE_KEY_TOKENS = ("password", "passwd", "wpa", "secret", "token", "api_key", "apikey")
+PROGRAM_LOG_FILENAME = "totaltraintool.log"
+
+
+def init_program_logger(log_dir: Path) -> logging.Logger:
+    """Configure a rotating file logger in log_dir for TotalTrainTool runtime logs."""
+    logger = logging.getLogger("totaltraintool")
+    logger.setLevel(logging.INFO)
+    try:
+        log_dir.mkdir(parents=True, exist_ok=True)
+        log_path = (log_dir / PROGRAM_LOG_FILENAME).resolve()
+        for h in logger.handlers:
+            if isinstance(h, RotatingFileHandler) and Path(h.baseFilename).resolve() == log_path:
+                return logger
+        handler = RotatingFileHandler(
+            log_path, maxBytes=1_000_000, backupCount=2, encoding="utf-8"
+        )
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+        logger.addHandler(handler)
+    except OSError:
+        pass
+    return logger
+
+
+def build_runtime_snapshot(
+    cfg: Any,
+    l2_status: str,
+    l3_metrics: Optional[Dict[str, Any]] = None,
+    pkt_count: int = 0,
+    err_count: int = 0,
+) -> str:
+    """Format OS, app version tag, running mode, Layer 3 status, and logging config."""
+    l3_m = l3_metrics or {}
+    os_str = f"{platform.platform()} (Python {platform.python_version()})"
+    lines = [
+        f"App Version (GitHub Tag): v{__version__}",
+        f"OS / Windows Version: {os_str}",
+        f"Layer 2 Mode: {getattr(cfg, 'l2_mode', '?')} | Status: {l2_status}",
+        (
+            f"Layer 3 Enabled: {getattr(cfg, 'l3_enabled', False)} | "
+            f"Status: {l3_m.get('status', 'Unknown')} | "
+            f"Endpoint: {getattr(cfg, 'withrottle_host', '')}:{getattr(cfg, 'withrottle_port', '')}"
+        ),
+        (
+            f"Logging Config: level={getattr(cfg, 'log_level', '?')}, "
+            f"continuous_csv={getattr(cfg, 'continuous_logging', False)}, "
+            f"auto_export_on_reset={getattr(cfg, 'auto_export_on_reset', False)}, "
+            f"max_log_file_mb={getattr(cfg, 'max_log_file_mb', 10.0)}, "
+            f"max_log_messages={getattr(cfg, 'max_log_messages', 2000)}, "
+            f"log_dir={getattr(cfg, 'log_dir', '')}"
+        ),
+        f"Session Counters: packets={pkt_count}, errors={err_count}",
+    ]
+    return "\n".join(lines)
+
+
+def log_program_event(
+    event_label: str,
+    cfg: Any,
+    l2_status: str,
+    l3_metrics: Optional[Dict[str, Any]] = None,
+    pkt_count: int = 0,
+    err_count: int = 0,
+    log_dir: Optional[Path] = None,
+) -> None:
+    """Write a structured runtime snapshot to totaltraintool.log and flush immediately."""
+    logger = logging.getLogger("totaltraintool")
+    if log_dir is not None and not any(isinstance(h, RotatingFileHandler) for h in logger.handlers):
+        init_program_logger(log_dir)
+    snapshot = build_runtime_snapshot(cfg, l2_status, l3_metrics, pkt_count, err_count)
+    logger.info("=== %s ===\n%s", event_label, snapshot)
+    for h in logger.handlers:
+        try:
+            h.flush()
+        except Exception:
+            pass
 
 
 def find_recent_capture_and_log_files(log_dir: Path) -> List[Path]:

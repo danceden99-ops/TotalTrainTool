@@ -18,6 +18,7 @@ import pwa
 from config import APP_DIR, CONFIG_FILE, AppConfig, load_config, save_config
 from diagnostics import DiagnosticsEngine
 from loconet_decoder import LocoNetDecoder, PacketEvent
+from log_submitter import init_program_logger, log_program_event
 from roster_loader import Roster, fetch_json_roster
 from stream_logger import StreamLogger, enforce_disk_cap, write_alerts_csv
 from transports import (
@@ -71,6 +72,8 @@ class SnifferApp:
             "heartbeat_sec": "-", "track_power": "-", "latency_ms": "-", "rejected": False,
         }
         self._bg_task: Optional[asyncio.Task] = None
+        init_program_logger(self._log_dir())
+        log_program_event("PROGRAM START", self.cfg, self.l2_status, self.l3_metrics)
         self.reload_roster()
 
     # ------------------------------------------------------------------ roster
@@ -131,6 +134,7 @@ class SnifferApp:
         loop = asyncio.get_running_loop()
         self.engine.reset_session()
 
+        self._set_l2_status("Simulator" if self.cfg.l2_mode == "simulator" else "Disconnected")
         if self.cfg.l2_mode == "direct_usb":
             self.l2_transport = DirectUSBTransport(
                 port=self.cfg.com_port, baud=int(self.cfg.baud_rate), rtscts=self.cfg.rtscts,
@@ -146,6 +150,7 @@ class SnifferApp:
                 on_packet=self._handle_l2_packet, on_status=self._set_l2_status,
             )
         self.l2_transport.start()
+        log.info("Capture started: mode=%s, l3_enabled=%s", self.cfg.l2_mode, self.cfg.l3_enabled)
 
         if self.cfg.l3_enabled:
             self.l3_monitor = WiThrottlePassiveMonitor(
@@ -168,6 +173,7 @@ class SnifferApp:
             self.l3_monitor = None
         if self.cfg.l2_mode == "simulator":
             self.l2_status = "Simulator"
+        log.info("Capture stopped")
 
     def _set_l2_status(self, status: str) -> None:
         if status == "Disconnected" and self.cfg.l2_mode == "simulator":

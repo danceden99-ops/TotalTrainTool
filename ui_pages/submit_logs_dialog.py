@@ -10,6 +10,7 @@ from log_submitter import (
     build_submission_zip,
     check_connectivity,
     find_recent_capture_and_log_files,
+    log_program_event,
     submit_logs_to_staticforms,
 )
 
@@ -66,6 +67,15 @@ def build(app_state):
                 app_state.stream_logger.flush()
             except Exception:
                 pass
+            log_program_event(
+                "USER SUBMIT LOGS",
+                app_state.cfg,
+                app_state.l2_status,
+                app_state.l3_metrics,
+                app_state.pkt_count,
+                app_state.err_count,
+                log_dir=app_state._log_dir(),
+            )
             files = find_recent_capture_and_log_files(app_state._log_dir())
             if not files:
                 dialog.close()
