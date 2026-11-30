@@ -65,7 +65,7 @@ class SnifferApp:
         self.err_count = 0
         self.l2_transport = None
         self.l3_monitor: Optional[WiThrottlePassiveMonitor] = None
-        self.l2_status = "Disconnected"
+        self.l2_status = "Simulator" if self.cfg.l2_mode == "simulator" else "Disconnected"
         self.l3_metrics = {
             "status": "Disabled", "server_version": "-", "server_type": "-",
             "heartbeat_sec": "-", "track_power": "-", "latency_ms": "-", "rejected": False,
@@ -166,9 +166,14 @@ class SnifferApp:
         if self.l3_monitor:
             self.l3_monitor.stop()
             self.l3_monitor = None
+        if self.cfg.l2_mode == "simulator":
+            self.l2_status = "Simulator"
 
     def _set_l2_status(self, status: str) -> None:
-        self.l2_status = status
+        if status == "Disconnected" and self.cfg.l2_mode == "simulator":
+            self.l2_status = "Simulator"
+        else:
+            self.l2_status = status
 
     def _set_l3_metrics(self, metrics: dict) -> None:
         self.l3_metrics = dict(metrics)
@@ -446,7 +451,9 @@ def main_page() -> None:
         d = st.decoder
         l2 = st.l2_status
         l2_badge.set_text(f"L2: {l2}")
-        l2_badge.props(f"color={'green' if l2.startswith('Connected') else 'red' if 'Error' in l2 else 'grey'}")
+        l2_badge.props(
+            f"color={'green' if l2.startswith('Connected') else 'blue' if l2 == 'Simulator' else 'red' if 'Error' in l2 else 'grey'}"
+        )
 
         l3 = st.l3_metrics.get("status", "Off")
         l3_badge.set_text("L3: Off" if not st.cfg.l3_enabled else f"L3: {l3[:28]}")

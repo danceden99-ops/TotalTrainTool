@@ -11,6 +11,11 @@ from roster_loader import autodetect_roster_paths, fetch_json_roster
 ROSTER_FILE_EXTS = {".xml", ".roster", ".zip", ".csv", ".json"}
 
 
+DIGITRAX_VID = 0x04D8
+DIGITRAX_KEYWORDS = ("digitrax", "dcs52", "dcs210", "dcs240", "pr3", "pr4", "locobuffer")
+USB_SERIAL_VIDS = {0x0403, 0x10C4, 0x1A86, 0x067B}
+
+
 def probe_tcp(host: str, port: int, timeout: float = 0.8) -> Tuple[bool, str]:
     """Passively test whether a TCP port accepts connections without sending any data."""
     try:
@@ -20,8 +25,32 @@ def probe_tcp(host: str, port: int, timeout: float = 0.8) -> Tuple[bool, str]:
         return False, str(exc)
 
 
+def probe_loconet_over_tcp(host: str = "127.0.0.1", port: int = 1234, timeout: float = 0.8) -> Tuple[bool, str]:
+    """Passively connect to host:port and verify JMRI LocoNetOverTcp's VERSION banner.
+
+    HTTP/AI servers like LM Studio or Ollama on localhost:1234 send nothing on bare TCP connect
+    and will be rejected instead of misidentified as LocoNetOverTcp.
+    """
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout) as sock:
+            sock.settimeout(0.6)
+            try:
+                data = sock.recv(256)
+            except socket.timeout:
+                return False, "Port open, but no LocoNetOverTcp VERSION banner (another service, e.g. LM Studio/Ollama)"
+            text = data.decode("ascii", errors="ignore").strip()
+            first_line = text.splitlines()[0] if text else ""
+            if first_line.startswith("VERSION ") or first_line.startswith("RECEIVE "):
+                return True, f"Verified JMRI LocoNetOverTcp ({first_line[:48]})"
+            if not first_line:
+                return False, "Port open, but no LocoNetOverTcp VERSION banner received"
+            return False, "Port open, but response is not LocoNetOverTcp"
+    except Exception:
+        return False, "Not listening"
+
+
 def probe_com_ports(check_open: bool = True) -> List[Dict[str, Any]]:
-    """Return detected serial/COM ports with descriptions and passive open-check status."""
+    """Return detected serial/COM ports, identifying Digitrax/LocoNet USB hardware."""
     results: List[Dict[str, Any]] = []
     try:
         import serial
@@ -33,31 +62,50 @@ def probe_com_ports(check_open: bool = True) -> List[Dict[str, Any]]:
     for p in ports:
         device = getattr(p, "device", "") or str(p)
         desc = getattr(p, "description", "") or ""
+        mfg = getattr(p, "manufacturer", "") or ""
+        prod = getattr(p, "product", "") or ""
         hwid = getattr(p, "hwid", "") or ""
+        vid = getattr(p, "vid", None)
+
+        blob = f"{desc} {mfg} {prod} {hwid}".lower()
+        is_digitrax = (vid == DIGITRAX_VID) or any(kw in blob for kw in DIGITRAX_KEYWORDS)
+        is_usb_serial = is_digitrax or (vid in USB_SERIAL_VIDS) or ("usb" in blob)
+
         accessible = True
-        status = "Detected"
+        in_use = False
         if check_open:
             try:
                 ser = serial.Serial(port=device, baudrate=57600, timeout=0.05)
                 ser.close()
-                status = "Available"
             except Exception as exc:
                 accessible = False
                 msg = str(exc)
                 if "PermissionError" in msg or "Access is denied" in msg or "in use" in msg.lower():
-                    status = "In use (e.g. JMRI)"
-                else:
-                    status = msg[:60]
+                    in_use = True
+
+        if is_digitrax:
+            status = "Digitrax / LocoNet USB (Available)" if accessible else (
+                "Digitrax / LocoNet USB (In use, e.g. JMRI)" if in_use else "Digitrax / LocoNet USB (Unavailable)"
+            )
+        elif is_usb_serial:
+            status = "USB Serial (not verified as Digitrax)" if accessible else (
+                "USB Serial (In use)" if in_use else "USB Serial (Unavailable)"
+            )
+        else:
+            status = "Standard / Virtual COM (not Digitrax USB)"
+
         results.append({
             "device": device,
             "description": desc,
             "hwid": hwid,
+            "vid": vid,
+            "is_digitrax": is_digitrax,
+            "is_usb_serial": is_usb_serial,
             "accessible": accessible,
             "status": status,
         })
 
-    # Prefer USB/Digitrax ports first, then sort by device name
-    results.sort(key=lambda r: (0 if "usb" in (r["description"] + r["hwid"]).lower() else 1, r["device"]))
+    results.sort(key=lambda r: (0 if r["is_digitrax"] else 1 if r["is_usb_serial"] else 2, r["device"]))
     return results
 
 
@@ -218,7 +266,7 @@ def add_firewall_rule(port: int = 8080, rule_name: str = FIREWALL_RULE_NAME, tim
 def probe_all() -> Dict[str, Any]:
     """Run all passive Layer 2, Layer 3, and Roster probes."""
     com_ports = probe_com_ports(check_open=True)
-    jmri_tcp_ok, jmri_tcp_msg = probe_tcp("127.0.0.1", 1234)
+    jmri_tcp_ok, jmri_tcp_msg = probe_loconet_over_tcp("127.0.0.1", 1234)
     lnwi_ok, lnwi_msg = probe_tcp("192.168.7.1", 12090)
     jmri_wt_ok, jmri_wt_msg = probe_tcp("127.0.0.1", 12090)
     roster_paths = autodetect_roster_paths()

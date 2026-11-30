@@ -30,8 +30,8 @@ class SetupProbeTests(unittest.TestCase):
 
     def test_probe_com_ports_sorts_usb_first_and_marks_in_use(self) -> None:
         fake_ports = [
-            SimpleNamespace(device="COM1", description="Communications Port", hwid="ACPI\\PNP0501"),
-            SimpleNamespace(device="COM5", description="Digitrax USB Serial", hwid="USB VID:PID=04D8:FF7E"),
+            SimpleNamespace(device="COM1", description="Communications Port", manufacturer="", product="", vid=None, hwid="ACPI\\PNP0501"),
+            SimpleNamespace(device="COM5", description="Digitrax USB Serial", manufacturer="Digitrax", product="PR4", vid=0x04D8, hwid="USB VID:PID=04D8:FF7E"),
         ]
 
         fake_serial = SimpleNamespace(
@@ -46,11 +46,57 @@ class SetupProbeTests(unittest.TestCase):
 
         self.assertEqual(len(res), 2)
         self.assertEqual(res[0]["device"], "COM5")
+        self.assertTrue(res[0]["is_digitrax"])
         self.assertTrue(res[0]["accessible"])
-        self.assertEqual(res[0]["status"], "Available")
+        self.assertIn("Digitrax", res[0]["status"])
         self.assertEqual(res[1]["device"], "COM1")
+        self.assertFalse(res[1]["is_digitrax"])
         self.assertFalse(res[1]["accessible"])
-        self.assertIn("In use", res[1]["status"])
+        self.assertIn("Standard", res[1]["status"])
+
+    def test_probe_loconet_over_tcp_verifies_banner_and_rejects_lm_studio(self) -> None:
+        import threading
+
+        # 1. Real LocoNetOverTcp greeting
+        srv1 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv1.bind(("127.0.0.1", 0))
+        srv1.listen(1)
+        p1 = srv1.getsockname()[1]
+
+        def serve_jmri():
+            conn, _ = srv1.accept()
+            conn.sendall(b"VERSION JMRI LocoNetOverTcp Server 1.0\r\n")
+            conn.close()
+
+        t1 = threading.Thread(target=serve_jmri, daemon=True)
+        t1.start()
+        try:
+            ok, msg = setup_probe.probe_loconet_over_tcp("127.0.0.1", p1, timeout=0.8)
+            self.assertTrue(ok)
+            self.assertIn("Verified JMRI LocoNetOverTcp", msg)
+        finally:
+            srv1.close()
+
+        # 2. Silent HTTP server (like LM Studio / Ollama on 1234)
+        srv2 = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv2.bind(("127.0.0.1", 0))
+        srv2.listen(1)
+        p2 = srv2.getsockname()[1]
+
+        def serve_silent():
+            conn, _ = srv2.accept()
+            import time
+            time.sleep(0.9)
+            conn.close()
+
+        t2 = threading.Thread(target=serve_silent, daemon=True)
+        t2.start()
+        try:
+            ok2, msg2 = setup_probe.probe_loconet_over_tcp("127.0.0.1", p2, timeout=0.5)
+            self.assertFalse(ok2)
+            self.assertIn("LM Studio", msg2)
+        finally:
+            srv2.close()
 
     def test_probe_jmri_web_roster(self) -> None:
         with patch("setup_probe.fetch_json_roster", return_value=[{"name": "Loco 1"}, {"name": "Loco 2"}]):

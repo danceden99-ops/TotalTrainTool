@@ -276,27 +276,39 @@ def build(app_state):
                 ui.label("Discovered Layer 2 Interfaces:").classes("text-xs font-bold text-slate-200")
                 if ports:
                     for p in ports:
-                        color = "text-emerald-300" if p["accessible"] else "text-amber-300"
+                        if p.get("is_digitrax") and p.get("accessible"):
+                            color = "text-emerald-300"
+                        elif p.get("is_digitrax") or p.get("is_usb_serial"):
+                            color = "text-amber-300"
+                        else:
+                            color = "text-slate-400"
                         ui.label(f"• {p['device']}: {p['description']} [{p['status']}]").classes(f"text-xs font-mono {color}")
                 else:
                     ui.label("• No USB / Serial COM ports detected.").classes("text-xs text-slate-400")
-                tcp_color = "text-emerald-300" if jmri_tcp.get("ok") else "text-slate-400"
-                tcp_state = "Reachable (JMRI LocoNetOverTcp active)" if jmri_tcp.get("ok") else "Not listening"
-                ui.label(f"• localhost:1234 (JMRI LocoNetOverTcp): {tcp_state}").classes(f"text-xs font-mono {tcp_color}")
+                tcp_msg = jmri_tcp.get("msg") or ("Verified JMRI LocoNetOverTcp" if jmri_tcp.get("ok") else "Not listening")
+                tcp_color = (
+                    "text-emerald-300"
+                    if jmri_tcp.get("ok")
+                    else "text-amber-300" if "Port open" in tcp_msg else "text-slate-400"
+                )
+                ui.label(f"• localhost:1234 (JMRI LocoNetOverTcp): {tcp_msg}").classes(f"text-xs font-mono {tcp_color}")
 
             port_names = [p["device"] for p in ports] or ["COM3"]
             com_select.options = port_names
-            avail_ports = [p["device"] for p in ports if p["accessible"]]
-            if avail_ports:
+            digitrax_ports = [p["device"] for p in ports if p.get("is_digitrax") and p.get("accessible")]
+            avail_ports = [p["device"] for p in ports if p.get("accessible")]
+            if digitrax_ports:
+                com_select.value = digitrax_ports[0]
+            elif avail_ports:
                 com_select.value = avail_ports[0]
             elif port_names:
                 com_select.value = port_names[0]
             com_select.update()
 
-            # Smart default for L2 mode based on discovery
+            # Smart default for L2 mode based on verified discovery only
             if jmri_tcp.get("ok"):
                 l2_mode.value = "loconet_over_tcp"
-            elif avail_ports:
+            elif digitrax_ports:
                 l2_mode.value = "direct_usb"
             else:
                 l2_mode.value = "simulator"
