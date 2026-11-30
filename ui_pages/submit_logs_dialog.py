@@ -1,0 +1,117 @@
+"""Submit Logs to Developer dialog (zips recent logs + sanitized config under 4.5 MB and posts to staticforms.dev)."""
+import asyncio
+from datetime import datetime
+from types import SimpleNamespace
+
+from nicegui import ui
+
+from config import CONFIG_FILE
+from log_submitter import (
+    build_submission_zip,
+    find_recent_capture_and_log_files,
+    submit_logs_to_staticforms,
+)
+
+
+def build(app_state):
+    with ui.dialog() as dialog, ui.card().classes("w-[540px] max-w-full"):
+        ui.label("Submit Logs to Developer").classes("text-lg font-bold")
+        summary_lbl = ui.label("").classes("text-xs text-slate-300")
+        files_lbl = ui.label("").classes("text-xs text-slate-400 font-mono whitespace-pre-wrap")
+
+        name_in = ui.input("Your Name (optional)").classes("w-full")
+        email_in = ui.input("Your Email (optional, for reply)").classes("w-full")
+        note_in = ui.textarea(
+            "Description / Short Note",
+            placeholder="Describe what happened (e.g., loco stopped responding, SLOTMAX error, LNWI disconnect)...",
+        ).props("rows=4").classes("w-full")
+
+        status_lbl = ui.label("").classes("text-xs text-amber-300")
+        status_lbl.set_visibility(False)
+
+        with ui.row().classes("w-full justify-end gap-2 mt-2"):
+            cancel_btn = ui.button("Cancel", on_click=dialog.close).props("flat")
+            send_btn = ui.button("Submit Logs", icon="send", color="primary")
+
+        def open_dialog() -> None:
+            try:
+                app_state.stream_logger.flush()
+            except Exception:
+                pass
+            files = find_recent_capture_and_log_files(app_state._log_dir())
+            if not files:
+                ui.notify(
+                    "No capture or log files found. Capture or export logs before submitting.",
+                    type="warning",
+                )
+                return
+            total_kb = sum(p.stat().st_size for p in files) / 1024.0
+            summary_lbl.set_text(
+                f"Found {len(files)} capture/log file(s) ({total_kb:.1f} KB uncompressed). "
+                "Sanitized sniffer_config.json (Wi-Fi passwords redacted) will be included, "
+                "and the zip will be trimmed if needed to stay under 4.5 MB."
+            )
+            preview = [p.name for p in files[:6]]
+            if len(files) > 6:
+                preview.append(f"... and {len(files) - 6} more")
+            files_lbl.set_text("Files: " + ", ".join(preview))
+            status_lbl.set_visibility(False)
+            send_btn.enable()
+            cancel_btn.enable()
+            dialog.open()
+
+        async def do_submit() -> None:
+            try:
+                app_state.stream_logger.flush()
+            except Exception:
+                pass
+            files = find_recent_capture_and_log_files(app_state._log_dir())
+            if not files:
+                dialog.close()
+                ui.notify(
+                    "No capture or log files found. Capture or export logs before submitting.",
+                    type="warning",
+                )
+                return
+
+            send_btn.disable()
+            cancel_btn.disable()
+            status_lbl.set_text("Packaging and uploading logs...")
+            status_lbl.set_visibility(True)
+
+            try:
+                zip_bytes, included, notes = await asyncio.to_thread(
+                    build_submission_zip,
+                    files,
+                    CONFIG_FILE,
+                    app_state.cfg,
+                )
+                stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                zip_name = f"TotalTrainTool_logs_{stamp}.zip"
+                ok, msg = await asyncio.to_thread(
+                    submit_logs_to_staticforms,
+                    name_in.value or "",
+                    email_in.value or "",
+                    note_in.value or "",
+                    zip_bytes,
+                    zip_name,
+                    included,
+                    notes,
+                )
+                if ok:
+                    dialog.close()
+                    note_in.value = ""
+                    ui.notify(f"{msg} ({len(zip_bytes) / 1024:.1f} KB sent)", type="positive")
+                else:
+                    status_lbl.set_text(f"Submission failed: {msg}")
+                    ui.notify(f"Submission failed: {msg}", type="negative")
+            except Exception as exc:
+                status_lbl.set_text(f"Submission error: {exc}")
+                ui.notify(f"Submission error: {exc}", type="negative")
+            finally:
+                send_btn.enable()
+                cancel_btn.enable()
+
+        send_btn.on_click(do_submit)
+
+    return SimpleNamespace(open=open_dialog)

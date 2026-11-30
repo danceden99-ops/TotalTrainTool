@@ -1,0 +1,259 @@
+"""Package recent capture/log files + sanitized config into a <4.5 MB zip and submit via staticforms.dev."""
+import io
+import json
+import urllib.error
+import urllib.request
+import uuid
+import zipfile
+from dataclasses import asdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from version import __version__
+
+STATICFORMS_URL = "https://api.staticforms.dev/submit"
+STATICFORMS_API_KEY = "sf_836594ff910506a1b44c0f3f"
+STATICFORMS_SUBJECT = "mr mass submission"
+
+# Free tier limit is 4.5 MB; keep zip under ~4.3 MB to leave room for multipart framing & text fields.
+MAX_ZIP_BYTES = int(4.3 * 1024 * 1024)
+CAPTURE_EXTENSIONS = {".csv", ".json", ".log", ".txt"}
+SENSITIVE_KEY_TOKENS = ("password", "passwd", "wpa", "secret", "token", "api_key", "apikey")
+
+
+def find_recent_capture_and_log_files(log_dir: Path) -> List[Path]:
+    """Return capture/log files in log_dir sorted newest-first."""
+    if not log_dir.exists() or not log_dir.is_dir():
+        return []
+    files = [
+        p for p in log_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in CAPTURE_EXTENSIONS and p.stat().st_size > 0
+    ]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return files
+
+
+def sanitize_config_dict(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Return a copy of config dict with Wi-Fi passwords and secret-like fields redacted."""
+    cleaned: Dict[str, Any] = {}
+    for k, v in raw.items():
+        kl = k.lower()
+        if isinstance(v, dict):
+            cleaned[k] = sanitize_config_dict(v)
+        elif any(tok in kl for tok in SENSITIVE_KEY_TOKENS):
+            cleaned[k] = "***REDACTED***" if v else ""
+        else:
+            cleaned[k] = v
+    return cleaned
+
+
+def load_sanitized_config_bytes(config_path: Optional[Path], fallback_cfg: Any = None) -> bytes:
+    """Load sniffer_config.json (or fallback AppConfig) and redact sensitive values."""
+    data: Dict[str, Any] = {}
+    if config_path and config_path.exists():
+        try:
+            loaded = json.loads(config_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                data = loaded
+        except Exception:
+            data = {}
+    if not data and fallback_cfg is not None:
+        try:
+            data = asdict(fallback_cfg)
+        except Exception:
+            data = {}
+    sanitized = sanitize_config_dict(data)
+    return json.dumps(sanitized, indent=2).encode("utf-8")
+
+
+def _trim_text_tail(raw_bytes: bytes, target_bytes: int, is_csv: bool) -> bytes:
+    """Keep the newest lines (preserving CSV header if applicable) within target_bytes."""
+    if target_bytes <= 0 or len(raw_bytes) <= target_bytes:
+        return raw_bytes[:max(0, target_bytes)]
+    text = raw_bytes.decode("utf-8", errors="replace")
+    lines = text.splitlines(keepends=True)
+    if not lines:
+        return b""
+
+    header = lines[0] if (is_csv and len(lines) > 1) else ""
+    body_lines = lines[1:] if header else lines
+    notice = f"# [TRIMMED TO FIT 4.5MB LIMIT - KEEPING MOST RECENT ENTRIES]\n"
+    budget = target_bytes - len(header.encode("utf-8")) - len(notice.encode("utf-8"))
+    if budget <= 0:
+        return (header + notice).encode("utf-8")[:target_bytes]
+
+    kept: List[str] = []
+    used = 0
+    for line in reversed(body_lines):
+        b_len = len(line.encode("utf-8"))
+        if used + b_len > budget:
+            break
+        kept.append(line)
+        used += b_len
+    kept.reverse()
+    return (header + notice + "".join(kept)).encode("utf-8")
+
+
+def _zip_with_entries(entries: List[Tuple[str, bytes]]) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for name, data in entries:
+            zf.writestr(name, data)
+    return buf.getvalue()
+
+
+def build_submission_zip(
+    log_files: List[Path],
+    config_path: Optional[Path] = None,
+    fallback_cfg: Any = None,
+    max_bytes: int = MAX_ZIP_BYTES,
+) -> Tuple[bytes, List[str], List[str]]:
+    """Build a zip archive <= max_bytes containing sanitized config and recent logs.
+
+    Returns (zip_bytes, included_filenames, notes).
+    """
+    entries: List[Tuple[str, bytes]] = []
+    included: List[str] = []
+    notes: List[str] = []
+
+    cfg_bytes = load_sanitized_config_bytes(config_path, fallback_cfg)
+    entries.append(("sniffer_config.json", cfg_bytes))
+    included.append("sniffer_config.json (sanitized)")
+
+    current_zip = _zip_with_entries(entries)
+    if len(current_zip) > max_bytes:
+        return current_zip, included, ["Config alone exceeded size cap"]
+
+    for path in log_files:
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            notes.append(f"Skipped {path.name}: {exc}")
+            continue
+
+        candidate = entries + [(path.name, raw)]
+        candidate_zip = _zip_with_entries(candidate)
+        if len(candidate_zip) <= max_bytes:
+            entries = candidate
+            current_zip = candidate_zip
+            included.append(path.name)
+            continue
+
+        # File did not fit whole; try trimming from the tail to fit remaining compressed budget.
+        remaining_zip_room = max_bytes - len(current_zip)
+        if remaining_zip_room < 2048:
+            notes.append(f"Omitted older file {path.name} (4.5 MB cap reached)")
+            break
+
+        # Binary search an uncompressed byte budget that compresses within max_bytes.
+        lo, hi = 0, len(raw)
+        best_trimmed: Optional[bytes] = None
+        best_zip: Optional[bytes] = None
+        is_csv = path.suffix.lower() == ".csv"
+        for _ in range(10):
+            mid = (lo + hi) // 2
+            if mid <= 0:
+                break
+            trimmed = _trim_text_tail(raw, mid, is_csv=is_csv)
+            test_zip = _zip_with_entries(entries + [(path.name, trimmed)])
+            if len(test_zip) <= max_bytes:
+                best_trimmed = trimmed
+                best_zip = test_zip
+                lo = mid + 1
+            else:
+                hi = mid - 1
+
+        if best_trimmed is not None and best_zip is not None and len(best_trimmed) > 0:
+            entries = entries + [(path.name, best_trimmed)]
+            current_zip = best_zip
+            included.append(f"{path.name} (trimmed)")
+            notes.append(f"Trimmed {path.name} to fit 4.5 MB limit")
+        else:
+            notes.append(f"Omitted {path.name} (4.5 MB cap reached)")
+        break
+
+    return current_zip, included, notes
+
+
+def _encode_multipart(fields: Dict[str, str], file_field: str, filename: str, file_bytes: bytes) -> Tuple[bytes, str]:
+    boundary = f"----TotalTrainToolBoundary{uuid.uuid4().hex}"
+    parts: List[bytes] = []
+    for key, val in fields.items():
+        parts.append(
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{key}"\r\n\r\n'
+            f"{val}\r\n".encode("utf-8")
+        )
+    parts.append(
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="{file_field}"; filename="{filename}"\r\n'
+        f"Content-Type: application/zip\r\n\r\n".encode("utf-8")
+    )
+    parts.append(file_bytes)
+    parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def submit_logs_to_staticforms(
+    name: str,
+    email: str,
+    note: str,
+    zip_bytes: bytes,
+    zip_filename: str,
+    included_files: Optional[List[str]] = None,
+    notes: Optional[List[str]] = None,
+    url: str = STATICFORMS_URL,
+    api_key: str = STATICFORMS_API_KEY,
+    subject: str = STATICFORMS_SUBJECT,
+    timeout: float = 30.0,
+) -> Tuple[bool, str]:
+    """POST the zipped logs and metadata to staticforms.dev."""
+    msg_lines = [
+        f"TotalTrainTool v{__version__} Log Submission",
+        f"Submitted: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Archive: {zip_filename} ({len(zip_bytes):,} bytes)",
+        "",
+        "User Note:",
+        note.strip() or "(no note provided)",
+    ]
+    if included_files:
+        msg_lines += ["", "Included Files:"] + [f"- {f}" for f in included_files]
+    if notes:
+        msg_lines += ["", "Packaging Notes:"] + [f"- {n}" for n in notes]
+
+    fields = {
+        "apiKey": api_key,
+        "subject": subject,
+        "name": name.strip() or "TotalTrainTool User",
+        "email": email.strip() or "noreply@totaltraintool.local",
+        "message": "\n".join(msg_lines),
+    }
+    body, content_type = _encode_multipart(fields, "attachment", zip_filename, zip_bytes)
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": content_type,
+            "Accept": "application/json",
+            "User-Agent": f"TotalTrainTool/{__version__}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_resp = resp.read().decode("utf-8", errors="replace")
+            if 200 <= resp.status < 300:
+                try:
+                    parsed = json.loads(raw_resp)
+                    if isinstance(parsed, dict) and parsed.get("success") is False:
+                        return False, str(parsed.get("message") or "Submission rejected by server.")
+                except json.JSONDecodeError:
+                    pass
+                return True, "Logs submitted to developer successfully."
+            return False, f"Server returned HTTP {resp.status}: {raw_resp[:200]}"
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:200]
+        return False, f"HTTP {exc.code}: {err_body or exc.reason}"
+    except Exception as exc:
+        return False, f"Network error: {exc}"

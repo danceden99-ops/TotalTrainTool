@@ -26,7 +26,17 @@ from transports import (
     SimulatorTransport,
     WiThrottlePassiveMonitor,
 )
-from ui_pages import alerts_page, layout_view, locos, network, overview, roster_page, setup_dialog, stream
+from ui_pages import (
+    alerts_page,
+    layout_view,
+    locos,
+    network,
+    overview,
+    roster_page,
+    setup_dialog,
+    stream,
+    submit_logs_dialog,
+)
 from ui_pages.common import SEV_BADGE, SEV_RANK, Shell
 from version import __version__
 
@@ -283,7 +293,7 @@ def _shutdown() -> None:
 NAV = [
     ("OPERATE", False, [("overview", "Overview", "dashboard"), ("locos", "Locos", "train"),
                         ("layout", "Layout", "grid_view"), ("alerts", "Alerts", "notifications")]),
-    ("DIAGNOSE", True, [("network", "Network", "wifi"), ("stream", "Stream", "list_alt")]),
+    ("DIAGNOSE", True, [("network", "WiThrottle", "wifi"), ("stream", "Stream", "list_alt")]),
     ("FLEET", True, [("roster", "Roster", "badge")]),
 ]
 BUILDERS = {
@@ -299,6 +309,7 @@ def main_page() -> None:
     st = app_state
     shell = Shell(st)
     setup = setup_dialog.build(st)
+    submit_logs = submit_logs_dialog.build(st)
     elog = st.engine.log
     sound_seen = [elog.sound_version]          # don't replay old alerts when a page is opened
 
@@ -339,6 +350,8 @@ def main_page() -> None:
                         .props("dense").classes("tt-iconbtn")
                     ui.button("Setup", icon="settings", on_click=setup.open, color="primary") \
                         .props("dense").classes("tt-iconbtn")
+                    ui.button("Submit Logs", icon="upload_file", on_click=submit_logs.open, color="secondary") \
+                        .props("dense").classes("tt-iconbtn")
             banner = ui.row().classes("w-full items-center no-wrap bg-red-900 rounded px-3 py-1")
             with banner:
                 ui.icon("error").classes("text-white")
@@ -361,6 +374,8 @@ def main_page() -> None:
                 widgets.append(b)
             group_widgets.append((tech_only, widgets))
         ui.space()
+        ui.button("Submit Logs", icon="upload_file", on_click=submit_logs.open) \
+            .props("flat align=left no-caps").classes("w-full text-sky-300")
         tech_switch = ui.switch("Technician view", value=st.cfg.ui_mode == "technician",
                                 on_change=lambda e: set_mode(bool(e.value)))
 
