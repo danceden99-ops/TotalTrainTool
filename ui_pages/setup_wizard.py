@@ -60,7 +60,8 @@ def build(app_state):
                 ).classes("w-full")
 
                 with ui.column().classes("w-full gap-2 mt-1") as usb_box:
-                    com_select = ui.select(["COM3"], value=cfg.com_port, label="USB COM Port", with_input=True) \
+                    com_select = ui.select(sorted({"COM3", cfg.com_port or "COM3"}), value=cfg.com_port or "COM3",
+                                           label="USB COM Port", with_input=True) \
                         .classes("w-full")
                     with ui.row().classes("w-full items-center gap-4"):
                         baud_in = ui.number("Baud Rate", value=cfg.baud_rate, format="%.0f").classes("w-36")
