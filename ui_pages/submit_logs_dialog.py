@@ -8,6 +8,7 @@ from nicegui import ui
 from config import CONFIG_FILE
 from log_submitter import (
     build_submission_zip,
+    check_connectivity,
     find_recent_capture_and_log_files,
     submit_logs_to_staticforms,
 )
@@ -76,10 +77,32 @@ def build(app_state):
 
             send_btn.disable()
             cancel_btn.disable()
-            status_lbl.set_text("Packaging and uploading logs...")
+            status_lbl.set_text("Checking Internet connectivity to staticforms.dev...")
             status_lbl.set_visibility(True)
 
             try:
+                internet_ok, lnwi_ok = await asyncio.to_thread(
+                    check_connectivity,
+                    app_state.cfg.withrottle_host,
+                    app_state.cfg.withrottle_port,
+                )
+                if not internet_ok:
+                    if lnwi_ok:
+                        msg = (
+                            "No Internet connection detected while connected to the WiThrottle/LNWI network "
+                            "(192.168.7.1). Please disconnect from the WiThrottle Wi-Fi, reconnect to your "
+                            "regular Internet network, and submit your logs again."
+                        )
+                    else:
+                        msg = (
+                            "Cannot reach api.staticforms.dev. Please check your Internet connection "
+                            "and try submitting your logs again."
+                        )
+                    status_lbl.set_text(msg)
+                    ui.notify(msg, type="warning", timeout=8000)
+                    return
+
+                status_lbl.set_text("Packaging and uploading logs...")
                 zip_bytes, included, notes = await asyncio.to_thread(
                     build_submission_zip,
                     files,

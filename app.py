@@ -15,7 +15,7 @@ from nicegui import app, ui
 
 import pwa
 
-from config import APP_DIR, AppConfig, load_config, save_config
+from config import APP_DIR, CONFIG_FILE, AppConfig, load_config, save_config
 from diagnostics import DiagnosticsEngine
 from loconet_decoder import LocoNetDecoder, PacketEvent
 from roster_loader import Roster, fetch_json_roster
@@ -34,6 +34,7 @@ from ui_pages import (
     overview,
     roster_page,
     setup_dialog,
+    setup_wizard,
     stream,
     submit_logs_dialog,
 )
@@ -308,7 +309,8 @@ def main_page() -> None:
     ui.add_head_html(pwa.HEAD_HTML)          # manifest, iOS meta tags, safe areas, compact-layout switch
     st = app_state
     shell = Shell(st)
-    setup = setup_dialog.build(st)
+    wizard = setup_wizard.build(st)
+    setup = setup_dialog.build(st, on_run_wizard=wizard.open)
     submit_logs = submit_logs_dialog.build(st)
     elog = st.engine.log
     sound_seen = [elog.sound_version]          # don't replay old alerts when a page is opened
@@ -489,6 +491,8 @@ def main_page() -> None:
             log.exception("UI refresh error")
 
     ui.timer(0.3, tick)
+    if not CONFIG_FILE.exists():
+        ui.timer(0.2, wizard.open, once=True)
 
 
 if __name__ in {"__main__", "__mp_main__"}:

@@ -89,3 +89,53 @@ class Shell:
             self.select(Selection.from_ref(alert.ref))
         self.version += 1
         self.navigate("alerts")
+
+
+def build_roster_browser_dialog(on_select: Callable[[str], None]) -> Callable[[str], None]:
+    """Build a reusable directory/file browser dialog for JMRI roster files. Returns open(start_path)."""
+    from pathlib import Path
+    from nicegui import ui
+    from setup_probe import list_directory_entries
+
+    with ui.dialog() as browse_dialog, ui.card().classes("w-[560px] max-w-full"):
+        ui.label("Browse for JMRI Roster Folder or File").classes("text-base font-bold")
+        cur_path_lbl = ui.label("").classes("text-xs font-mono text-sky-300 break-all")
+        entries_col = ui.column().classes("w-full max-h-72 overflow-y-auto gap-1 border border-slate-700 rounded p-2")
+        selected_path = [""]
+
+        def render_dir(path_str: str) -> None:
+            target, items = list_directory_entries(path_str)
+            selected_path[0] = str(target) if str(target) else ""
+            cur_path_lbl.set_text(str(target) if str(target) else "Select Drive")
+            entries_col.clear()
+            with entries_col:
+                if not items:
+                    ui.label("No subfolders or roster files here.").classes("text-xs text-slate-400")
+                for item in items:
+                    icon = "folder" if item["is_dir"] else "description"
+                    color = "text-amber-300" if item["is_dir"] else "text-sky-300"
+
+                    def on_pick(it=item):
+                        if it["is_dir"]:
+                            render_dir(it["path"])
+                        else:
+                            on_select(it["path"])
+                            browse_dialog.close()
+
+                    ui.button(item["name"], icon=icon, on_click=on_pick) \
+                        .props("flat align=left dense no-caps").classes(f"w-full text-xs {color}")
+
+        with ui.row().classes("w-full justify-end gap-2 mt-2"):
+            ui.button("Cancel", on_click=browse_dialog.close).props("flat")
+            ui.button(
+                "Use This Folder",
+                icon="check",
+                color="primary",
+                on_click=lambda: (on_select(selected_path[0]), browse_dialog.close()),
+            )
+
+    def open_browser(start_path: str = "") -> None:
+        render_dir(start_path or str(Path.home()))
+        browse_dialog.open()
+
+    return open_browser

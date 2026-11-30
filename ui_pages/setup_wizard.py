@@ -1,0 +1,456 @@
+"""First-Run Setup Wizard: probes Layer 2, Layer 3, Roster, and configures Logging defaults."""
+import asyncio
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List
+
+from nicegui import ui
+
+from config import APP_DIR, save_config
+from setup_probe import add_firewall_rule, connect_wifi_ssid, probe_all
+from ui_pages.common import build_roster_browser_dialog
+
+
+def build(app_state):
+    cfg = app_state.cfg
+    probe_data: Dict[str, Any] = {}
+
+    open_roster_browser = build_roster_browser_dialog(lambda p: setattr(roster_path_in, "value", p))
+
+    def open_browser() -> None:
+        start = (roster_path_in.value or "").strip() or str(Path.home())
+        open_roster_browser(start)
+
+    # ------------------------------------------------------------------ Wizard Dialog
+    with ui.dialog().props("persistent") as dialog, ui.card().classes("w-[700px] max-w-full"):
+        with ui.row().classes("w-full items-center justify-between"):
+            ui.label("TotalTrainTool First-Run Setup Wizard").classes("text-lg font-bold")
+            ui.badge("PASSIVE / READ-ONLY", color="green").classes("font-mono text-xs")
+        ui.label(
+            "No sniffer_config.json was found. This wizard probes your PC for LocoNet, WiThrottle/LNWI, "
+            "and JMRI Roster sources, and sets up passive logging."
+        ).classes("text-xs text-slate-400 mb-2")
+
+        probe_status_lbl = ui.label("Probing hardware and local services...").classes("text-xs text-amber-300")
+
+        with ui.stepper().props("vertical").classes("w-full") as stepper:
+            # ========================================================== STEP 1: Layer 2
+            with ui.step("Layer 2: LocoNet Source"):
+                ui.label(
+                    "Choose how TotalTrainTool receives Digitrax LocoNet traffic (read-only):"
+                ).classes("text-sm font-semibold")
+                ui.label(
+                    "• Direct DCS52 USB (COM Port): Plugs directly into the DCS52 rear USB port (or PR3/PR4). "
+                    "Close JMRI first because Windows allows only one app per COM port.\n"
+                    "• JMRI LocoNetOverTcp: Connects to JMRI's LocoNetOverTcp Server (default 127.0.0.1:1234) "
+                    "so JMRI and TotalTrainTool can run together.\n"
+                    "• Offline Simulator: Generates synthetic LocoNet traffic for testing without layout hardware."
+                ).classes("text-xs text-slate-300 whitespace-pre-line mb-2")
+
+                l2_discovery_box = ui.column().classes("w-full bg-slate-900 border border-slate-700 rounded p-2 gap-1 mb-2")
+
+                l2_mode = ui.radio(
+                    {
+                        "direct_usb": "Direct DCS52 USB (COM Port)",
+                        "loconet_over_tcp": "JMRI LocoNetOverTcp (TCP Socket)",
+                        "simulator": "Offline Simulator (Test Mode)",
+                    },
+                    value=cfg.l2_mode,
+                ).classes("w-full")
+
+                with ui.column().classes("w-full gap-2 mt-1") as usb_box:
+                    com_select = ui.select(["COM3"], value=cfg.com_port, label="USB COM Port", with_input=True) \
+                        .classes("w-full")
+                    with ui.row().classes("w-full items-center gap-4"):
+                        baud_in = ui.number("Baud Rate", value=cfg.baud_rate, format="%.0f").classes("w-36")
+                        rtscts_sw = ui.switch("Hardware Flow Control (RTS/CTS)", value=cfg.rtscts)
+
+                with ui.row().classes("w-full gap-2 mt-1") as tcp_box:
+                    jmri_host_in = ui.input("JMRI Host IP", value=cfg.jmri_tcp_host).classes("flex-1")
+                    jmri_port_in = ui.number("TCP Port", value=cfg.jmri_tcp_port, format="%.0f").classes("w-32")
+
+                def sync_l2_visibility() -> None:
+                    usb_box.set_visibility(l2_mode.value == "direct_usb")
+                    tcp_box.set_visibility(l2_mode.value == "loconet_over_tcp")
+
+                l2_mode.on_value_change(lambda _: sync_l2_visibility())
+                sync_l2_visibility()
+
+                with ui.stepper_navigation():
+                    ui.button("Re-scan", icon="refresh", on_click=lambda: run_probes()).props("flat")
+                    ui.button("Next", on_click=stepper.next, color="primary")
+
+            # ========================================================== STEP 2: Layer 3
+            with ui.step("Layer 3: WiThrottle / LNWI (Optional)"):
+                ui.label(
+                    "Passively monitors a Digitrax LNWI (192.168.7.1:12090) or JMRI WiThrottle server "
+                    "for track power, turnouts, heartbeat latency, and 4-device capacity limits."
+                ).classes("text-xs text-slate-300 mb-1")
+                ui.label(
+                    "Note: Connecting this PC to an LNWI uses 1 of its 4 Wi-Fi client slots. "
+                    "If you already capture Layer 2, you can skip this step and still see phone throttle commands on LocoNet."
+                ).classes("text-xs text-amber-300 mb-2")
+
+                l3_discovery_box = ui.column().classes("w-full bg-slate-900 border border-slate-700 rounded p-2 gap-1 mb-2")
+
+                l3_choice = ui.radio(
+                    {
+                        "skip": "Skip Layer 3 (Disabled)",
+                        "lnwi": "Monitor Digitrax LNWI (192.168.7.1:12090)",
+                        "custom": "Use Custom WiThrottle Server Address / Port",
+                    },
+                    value="skip",
+                ).classes("w-full")
+
+                with ui.row().classes("w-full gap-2 mt-1") as l3_addr_box:
+                    wt_host_in = ui.input("WiThrottle Host IP", value=cfg.withrottle_host).classes("flex-1")
+                    wt_port_in = ui.number("Port", value=cfg.withrottle_port, format="%.0f").classes("w-32")
+
+                with ui.column().classes("w-full gap-2 mt-1 p-2 rounded bg-slate-900 border border-slate-700") as lnwi_wifi_box:
+                    ui.label("LNWI Wi-Fi Network (Optional)").classes("text-xs font-bold text-slate-200")
+                    wifi_warn_lbl = ui.label(
+                        "WARNING: If this PC has only a single Wi-Fi connection (no second Wi-Fi adapter and no "
+                        "Ethernet cable), connecting to the LNWI network will cause you to lose connectivity to your "
+                        "local LAN and the Internet until you switch back."
+                    ).classes("text-xs text-amber-200 bg-amber-950 border border-amber-700 rounded p-2")
+                    with ui.row().classes("w-full items-center gap-2"):
+                        wifi_select = ui.select([], label="Visible Wi-Fi Networks (LNWI listed first)", with_input=True) \
+                            .classes("flex-1")
+                        ui.button("Scan Wi-Fi", icon="wifi_find", on_click=lambda: run_probes()).props("dense outline")
+                        wifi_conn_btn = ui.button("Connect", icon="wifi", color="primary").props("dense")
+
+                    async def connect_selected_wifi() -> None:
+                        ssid = (wifi_select.value or "").strip()
+                        if not ssid:
+                            ui.notify("Select a Wi-Fi network first.", type="warning")
+                            return
+                        wifi_conn_btn.disable()
+                        try:
+                            ok, msg = await asyncio.to_thread(connect_wifi_ssid, ssid)
+                            ui.notify(msg, type="positive" if ok else "warning", timeout=6000)
+                            if ok:
+                                await asyncio.sleep(2.0)
+                                await run_probes()
+                        finally:
+                            wifi_conn_btn.enable()
+
+                    wifi_conn_btn.on_click(connect_selected_wifi)
+
+                def sync_l3_visibility() -> None:
+                    if l3_choice.value == "lnwi":
+                        wt_host_in.value = "192.168.7.1"
+                        wt_port_in.value = 12090
+                    l3_addr_box.set_visibility(l3_choice.value != "skip")
+                    lnwi_wifi_box.set_visibility(l3_choice.value == "lnwi")
+
+                l3_choice.on_value_change(lambda _: sync_l3_visibility())
+                sync_l3_visibility()
+
+                with ui.stepper_navigation():
+                    ui.button("Back", on_click=stepper.previous).props("flat")
+                    ui.button("Re-scan", icon="refresh", on_click=lambda: run_probes()).props("flat")
+                    ui.button("Skip Step", on_click=lambda: (setattr(l3_choice, "value", "skip"), stepper.next())).props("flat")
+                    ui.button("Next", on_click=stepper.next, color="primary")
+
+            # ========================================================== STEP 3: Roster
+            with ui.step("JMRI Roster (Optional)"):
+                ui.label(
+                    "Links DCC locomotive addresses to their roster names, thumbnails, function labels (F0-F28), "
+                    "CV29 speed-step capabilities, and transponding settings."
+                ).classes("text-xs text-slate-300 mb-2")
+
+                roster_discovery_box = ui.column().classes("w-full bg-slate-900 border border-slate-700 rounded p-2 gap-1 mb-2")
+
+                roster_choice = ui.radio(
+                    {
+                        "skip": "Skip Roster Setup",
+                        "local": "Load from Local JMRI Roster Folder / File",
+                        "web": "Sync from JMRI Web Server (http://127.0.0.1:12080/json/roster)",
+                    },
+                    value="skip",
+                ).classes("w-full")
+
+                with ui.column().classes("w-full gap-2 mt-1") as roster_local_box:
+                    detected_roster_select = ui.select([], label="Discovered Roster Locations").classes("w-full")
+                    with ui.row().classes("w-full items-center gap-2"):
+                        roster_path_in = ui.input(
+                            "Roster Folder, roster.xml, .roster/.zip, or .csv/.json",
+                            value=cfg.jmri_roster_path,
+                        ).classes("flex-1")
+                        ui.button("Browse...", icon="folder_open", on_click=open_browser).props("outline")
+
+                    def on_detected_pick(e) -> None:
+                        if e.value:
+                            roster_path_in.value = e.value
+
+                    detected_roster_select.on_value_change(on_detected_pick)
+
+                with ui.column().classes("w-full gap-2 mt-1") as roster_web_box:
+                    roster_url_in = ui.input("JMRI Web Server JSON Roster URL", value=cfg.jmri_json_url).classes("w-full")
+
+                def sync_roster_visibility() -> None:
+                    roster_local_box.set_visibility(roster_choice.value == "local")
+                    roster_web_box.set_visibility(roster_choice.value == "web")
+
+                roster_choice.on_value_change(lambda _: sync_roster_visibility())
+                sync_roster_visibility()
+
+                with ui.stepper_navigation():
+                    ui.button("Back", on_click=stepper.previous).props("flat")
+                    ui.button("Re-scan", icon="refresh", on_click=lambda: run_probes()).props("flat")
+                    ui.button("Skip Step", on_click=lambda: (setattr(roster_choice, "value", "skip"), stepper.next())).props("flat")
+                    ui.button("Next", on_click=stepper.next, color="primary")
+
+            # ========================================================== STEP 4: Logging
+            with ui.step("Logging & Finish"):
+                ui.label(
+                    "Configure automatic passive logging. By default, logging is ON and continuous CSV saving "
+                    "is enabled up to your disk cap."
+                ).classes("text-xs text-slate-300 mb-2")
+
+                log_level_sel = ui.select(
+                    options={
+                        "verbose": "Verbose — Log All Packets (Recommended)",
+                        "normal": "Normal — Skip Idle / ACK Noise",
+                        "alerts": "Alerts & Power Only",
+                        "off": "Off — Disable Logging",
+                    },
+                    value="verbose",
+                    label="Logging Verbosity",
+                ).classes("w-full")
+
+                cont_csv_sw = ui.switch(
+                    "Continuous CSV file saving ON (appends daily dcc_stream_YYYYMMDD.csv & dcc_alertlog_YYYYMMDD.csv)",
+                    value=True,
+                )
+                auto_export_sw = ui.switch(
+                    "Auto-save session CSV before in-memory log resets",
+                    value=True,
+                )
+                with ui.row().classes("w-full gap-2"):
+                    max_mb_in = ui.number("Max Log Disk Cap (MB)", value=10.0, min=1, format="%.1f").classes("w-48")
+                    max_msgs_in = ui.number("In-Memory Reset After (Msgs)", value=2000, min=100, format="%.0f").classes("flex-1")
+                log_dir_in = ui.input("Log Export Folder", value=cfg.log_dir or str(APP_DIR / "logs")).classes("w-full")
+
+                with ui.column().classes("w-full gap-1 mt-2 p-2 rounded bg-slate-900 border border-slate-700"):
+                    ui.label("Windows Firewall — Remote Browser Access (Port 8080)").classes("text-xs font-bold text-slate-200")
+                    ui.label(
+                        "Optional: Allows phones/tablets on your Private home Wi-Fi to view TotalTrainTool at "
+                        "http://<pc-ip>:8080. Adding this rule requires Administrator privileges and will trigger "
+                        "a Windows UAC confirmation prompt."
+                    ).classes("text-xs text-slate-400")
+                    with ui.row().classes("w-full items-center justify-between gap-2 mt-1"):
+                        fw_status_lbl = ui.label("Checking firewall rule...").classes("text-xs font-mono text-slate-300")
+                        fw_add_btn = ui.button("Add Firewall Rule (Port 8080)", icon="security", color="primary").props("dense outline")
+
+                    async def do_add_firewall() -> None:
+                        fw_add_btn.disable()
+                        ok = False
+                        try:
+                            ok, msg = await asyncio.to_thread(add_firewall_rule, 8080)
+                            ui.notify(msg, type="positive" if ok else "warning", timeout=6000)
+                            if ok:
+                                fw_status_lbl.set_text("Inbound TCP port 8080 (Private): Allowed")
+                                fw_status_lbl.classes("text-xs font-mono text-emerald-300", remove="text-amber-300 text-slate-300")
+                                fw_add_btn.disable()
+                        finally:
+                            if not ok:
+                                fw_add_btn.enable()
+
+                    fw_add_btn.on_click(do_add_firewall)
+
+                with ui.stepper_navigation():
+                    ui.button("Back", on_click=stepper.previous).props("flat")
+                    finish_btn = ui.button("Finish & Start Capture", icon="check", color="positive")
+
+        # ------------------------------------------------------------------ Probing & Rendering
+        def _apply_probe_results(res: Dict[str, Any]) -> None:
+            probe_data.clear()
+            probe_data.update(res)
+
+            # --- Layer 2 discovery UI
+            ports = res.get("com_ports", [])
+            jmri_tcp = res.get("jmri_tcp", {})
+            l2_discovery_box.clear()
+            with l2_discovery_box:
+                ui.label("Discovered Layer 2 Interfaces:").classes("text-xs font-bold text-slate-200")
+                if ports:
+                    for p in ports:
+                        color = "text-emerald-300" if p["accessible"] else "text-amber-300"
+                        ui.label(f"• {p['device']}: {p['description']} [{p['status']}]").classes(f"text-xs font-mono {color}")
+                else:
+                    ui.label("• No USB / Serial COM ports detected.").classes("text-xs text-slate-400")
+                tcp_color = "text-emerald-300" if jmri_tcp.get("ok") else "text-slate-400"
+                tcp_state = "Reachable (JMRI LocoNetOverTcp active)" if jmri_tcp.get("ok") else "Not listening"
+                ui.label(f"• localhost:1234 (JMRI LocoNetOverTcp): {tcp_state}").classes(f"text-xs font-mono {tcp_color}")
+
+            port_names = [p["device"] for p in ports] or ["COM3"]
+            com_select.options = port_names
+            avail_ports = [p["device"] for p in ports if p["accessible"]]
+            if avail_ports:
+                com_select.value = avail_ports[0]
+            elif port_names:
+                com_select.value = port_names[0]
+            com_select.update()
+
+            # Smart default for L2 mode based on discovery
+            if jmri_tcp.get("ok"):
+                l2_mode.value = "loconet_over_tcp"
+            elif avail_ports:
+                l2_mode.value = "direct_usb"
+            else:
+                l2_mode.value = "simulator"
+            sync_l2_visibility()
+
+            # --- Layer 3 discovery UI
+            lnwi = res.get("lnwi", {})
+            jmri_wt = res.get("jmri_wt", {})
+            wifi_info = res.get("wifi", {})
+            ssids = wifi_info.get("ssids", [])
+            cur_ssid = wifi_info.get("current_ssid", "")
+            multi_uplink = bool(wifi_info.get("has_multiple_uplinks"))
+
+            l3_discovery_box.clear()
+            with l3_discovery_box:
+                ui.label("Discovered WiThrottle Servers & Wi-Fi:").classes("text-xs font-bold text-slate-200")
+                lnwi_c = "text-emerald-300" if lnwi.get("ok") else "text-slate-400"
+                ui.label(
+                    f"• 192.168.7.1:12090 (Digitrax LNWI): {'Reachable' if lnwi.get('ok') else 'Not reachable'}"
+                ).classes(f"text-xs font-mono {lnwi_c}")
+                wt_c = "text-emerald-300" if jmri_wt.get("ok") else "text-slate-400"
+                ui.label(
+                    f"• 127.0.0.1:12090 (JMRI WiThrottle): {'Reachable' if jmri_wt.get('ok') else 'Not reachable'}"
+                ).classes(f"text-xs font-mono {wt_c}")
+                uplink_txt = (
+                    "Multiple uplinks detected (Ethernet or 2+ Wi-Fi adapters)."
+                    if multi_uplink
+                    else "Single Wi-Fi adapter detected (no Ethernet / 2nd Wi-Fi)."
+                )
+                ui.label(
+                    f"• Current Wi-Fi: {cur_ssid or 'Not connected'} — {uplink_txt}"
+                ).classes("text-xs font-mono text-slate-300")
+
+            wifi_select.options = ssids or ([cfg.lnwi_ssid_note] if cfg.lnwi_ssid_note else [])
+            if ssids:
+                lnwi_matches = [s for s in ssids if "dtx" in s.lower() or "lnwi" in s.lower() or "lnserver" in s.lower()]
+                wifi_select.value = lnwi_matches[0] if lnwi_matches else ssids[0]
+            wifi_select.update()
+            if multi_uplink:
+                wifi_warn_lbl.set_text(
+                    "Note: Switching Wi-Fi to the LNWI network disconnects that Wi-Fi adapter from your home "
+                    "LAN/Internet, though your PC appears to have another uplink (Ethernet or 2nd Wi-Fi)."
+                )
+            else:
+                wifi_warn_lbl.set_text(
+                    "WARNING: Only a single Wi-Fi connection was detected (no second Wi-Fi adapter and no active "
+                    "Ethernet). If you select and connect to the LNWI network, you will lose connectivity to your "
+                    "local LAN and the Internet until you switch back."
+                )
+
+            if lnwi.get("ok"):
+                l3_choice.value = "lnwi"
+            elif jmri_wt.get("ok"):
+                l3_choice.value = "custom"
+                wt_host_in.value = "127.0.0.1"
+                wt_port_in.value = 12090
+            else:
+                l3_choice.value = "skip"
+            sync_l3_visibility()
+
+            # --- Roster discovery UI
+            r_paths: List[str] = res.get("roster_paths", [])
+            web_r = res.get("web_roster", {})
+            roster_discovery_box.clear()
+            with roster_discovery_box:
+                ui.label("Discovered JMRI Roster Sources:").classes("text-xs font-bold text-slate-200")
+                if r_paths:
+                    for rp in r_paths:
+                        ui.label(f"• Local: {rp}").classes("text-xs font-mono text-emerald-300 break-all")
+                else:
+                    ui.label("• No local JMRI roster found in default folders.").classes("text-xs text-slate-400")
+                wr_c = "text-emerald-300" if web_r.get("ok") else "text-slate-400"
+                ui.label(
+                    f"• JMRI Web Server (127.0.0.1:12080): {web_r.get('msg', 'Not reachable')}"
+                ).classes(f"text-xs font-mono {wr_c}")
+
+            detected_roster_select.options = r_paths
+            detected_roster_select.set_visibility(bool(r_paths))
+            if r_paths:
+                detected_roster_select.value = r_paths[0]
+                roster_path_in.value = r_paths[0]
+                roster_choice.value = "local"
+            elif web_r.get("ok"):
+                roster_choice.value = "web"
+            else:
+                roster_choice.value = "skip"
+            detected_roster_select.update()
+            sync_roster_visibility()
+
+            if res.get("firewall_8080"):
+                fw_status_lbl.set_text("Inbound TCP port 8080 (Private): Already allowed")
+                fw_status_lbl.classes("text-xs font-mono text-emerald-300", remove="text-amber-300 text-slate-300")
+                fw_add_btn.disable()
+            else:
+                fw_status_lbl.set_text("Inbound TCP port 8080 (Private): Not configured yet")
+                fw_status_lbl.classes("text-xs font-mono text-amber-300", remove="text-emerald-300 text-slate-300")
+                fw_add_btn.enable()
+
+            probe_status_lbl.set_text("Discovery complete. Review or override selections below.")
+
+        async def run_probes() -> None:
+            probe_status_lbl.set_text("Probing COM ports, LocoNetOverTcp, LNWI/WiThrottle, and JMRI Roster...")
+            res = await asyncio.to_thread(probe_all)
+            _apply_probe_results(res)
+
+        async def finish_wizard() -> None:
+            finish_btn.disable()
+            try:
+                cfg.l2_mode = l2_mode.value
+                cfg.com_port = com_select.value or "COM3"
+                cfg.baud_rate = int(baud_in.value or 57600)
+                cfg.rtscts = bool(rtscts_sw.value)
+                cfg.jmri_tcp_host = (jmri_host_in.value or "127.0.0.1").strip()
+                cfg.jmri_tcp_port = int(jmri_port_in.value or 1234)
+
+                cfg.l3_enabled = l3_choice.value != "skip"
+                cfg.withrottle_host = (wt_host_in.value or "192.168.7.1").strip()
+                cfg.withrottle_port = int(wt_port_in.value or 12090)
+                if wifi_select.value:
+                    cfg.lnwi_ssid_note = str(wifi_select.value).strip()
+
+                if roster_choice.value == "local":
+                    cfg.jmri_roster_path = (roster_path_in.value or "").strip()
+                elif roster_choice.value == "skip":
+                    cfg.jmri_roster_path = ""
+                elif roster_choice.value == "web":
+                    cfg.jmri_json_url = (roster_url_in.value or "http://127.0.0.1:12080/json/roster").strip()
+
+                cfg.log_level = log_level_sel.value or "verbose"
+                cfg.continuous_logging = bool(cont_csv_sw.value)
+                cfg.auto_export_on_reset = bool(auto_export_sw.value)
+                cfg.max_log_file_mb = max(1.0, float(max_mb_in.value or 10.0))
+                cfg.max_log_messages = max(100, int(max_msgs_in.value or 2000))
+                cfg.log_dir = (log_dir_in.value or "").strip() or str(APP_DIR / "logs")
+
+                save_config(cfg)
+                app_state.set_continuous_logging(cfg.continuous_logging)
+
+                if roster_choice.value == "web":
+                    await app_state.sync_roster_from_web()
+                else:
+                    app_state.reload_roster()
+
+                dialog.close()
+                app_state.start_capture()
+                ui.notify("Setup saved to sniffer_config.json", type="positive")
+            finally:
+                finish_btn.enable()
+
+        finish_btn.on_click(finish_wizard)
+
+        def open_wizard() -> None:
+            stepper.set_value("Layer 2: LocoNet Source")
+            dialog.open()
+            asyncio.create_task(run_probes())
+
+    return SimpleNamespace(open=open_wizard)

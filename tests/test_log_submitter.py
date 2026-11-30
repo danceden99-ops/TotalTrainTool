@@ -126,6 +126,36 @@ class LogSubmitterTests(unittest.TestCase):
         self.assertIn(b'filename="logs.zip"', captured["body"])
         self.assertIn(b"Loco 3 stalled", captured["body"])
 
+    def test_check_connectivity_detects_internet_and_withrottle(self) -> None:
+        class _DummySock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_connect(addr, timeout=2.0):
+            host, _port = addr
+            if host == "192.168.7.1":
+                return _DummySock()
+            raise OSError("Network unreachable")
+
+        with patch("socket.create_connection", side_effect=fake_connect):
+            internet_ok, lnwi_ok = log_submitter.check_connectivity()
+        self.assertFalse(internet_ok)
+        self.assertTrue(lnwi_ok)
+
+        def fake_connect_internet(addr, timeout=2.0):
+            host, _port = addr
+            if host == log_submitter.STATICFORMS_HOST:
+                return _DummySock()
+            raise OSError("No LNWI")
+
+        with patch("socket.create_connection", side_effect=fake_connect_internet):
+            internet_ok2, lnwi_ok2 = log_submitter.check_connectivity()
+        self.assertTrue(internet_ok2)
+        self.assertFalse(lnwi_ok2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,6 +1,7 @@
 """Package recent capture/log files + sanitized config into a <4.5 MB zip and submit via staticforms.dev."""
 import io
 import json
+import socket
 import urllib.error
 import urllib.request
 import uuid
@@ -13,6 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from version import __version__
 
 STATICFORMS_URL = "https://api.staticforms.dev/submit"
+STATICFORMS_HOST = "api.staticforms.dev"
 STATICFORMS_API_KEY = "sf_836594ff910506a1b44c0f3f"
 STATICFORMS_SUBJECT = "mr mass submission"
 
@@ -193,6 +195,35 @@ def _encode_multipart(fields: Dict[str, str], file_field: str, filename: str, fi
     parts.append(file_bytes)
     parts.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def check_connectivity(
+    withrottle_host: str = "192.168.7.1",
+    withrottle_port: int = 12090,
+    staticforms_host: str = STATICFORMS_HOST,
+    timeout: float = 2.0,
+) -> Tuple[bool, bool]:
+    """Check (internet_reachable, withrottle_lnwi_reachable) via passive TCP connect."""
+    internet_ok = False
+    try:
+        with socket.create_connection((staticforms_host, 443), timeout=timeout):
+            internet_ok = True
+    except Exception:
+        internet_ok = False
+
+    lnwi_ok = False
+    targets = [(withrottle_host or "192.168.7.1", int(withrottle_port or 12090))]
+    if (withrottle_host or "").strip() != "192.168.7.1":
+        targets.append(("192.168.7.1", 12090))
+    for host, port in targets:
+        try:
+            with socket.create_connection((host, port), timeout=min(timeout, 1.0)):
+                lnwi_ok = True
+                break
+        except Exception:
+            continue
+
+    return internet_ok, lnwi_ok
 
 
 def submit_logs_to_staticforms(

@@ -3,6 +3,7 @@ from nicegui import ui
 
 from config import APP_DIR, save_config
 from roster_loader import Roster, autodetect_roster_paths
+from ui_pages.common import build_roster_browser_dialog
 
 
 def _num(widget, default, cast=float):
@@ -12,7 +13,7 @@ def _num(widget, default, cast=float):
         return default
 
 
-def build(app):
+def build(app, on_run_wizard=None):
     cfg = app.cfg
     with ui.dialog() as dialog, ui.card().classes("w-[640px] max-w-full"):
         ui.label("Setup").classes("text-lg font-bold")
@@ -115,7 +116,17 @@ def build(app):
             with ui.tab_panel(t_roster).classes("gap-2"):
                 ui.label("JMRI roster (read-only). Accepts the JMRI folder, a roster.xml, a JMRI .roster/.zip export, "
                          "a copied roster folder, or an exported .csv / .json file.").classes("text-xs text-slate-400")
-                roster_path = ui.input("Roster path", value=cfg.jmri_roster_path).classes("w-full")
+                open_roster_browser = build_roster_browser_dialog(lambda p: setattr(roster_path, "value", p))
+                with ui.row().classes("w-full items-center gap-2"):
+                    roster_path = ui.input("Roster path", value=cfg.jmri_roster_path).classes("flex-1")
+                    ui.button(
+                        "Browse...",
+                        icon="folder_open",
+                        on_click=lambda: open_roster_browser(
+                            (roster_path.value or "").strip()
+                            or (autodetect_roster_paths() or [""])[0]
+                        ),
+                    ).props("dense outline")
 
                 def detect() -> None:
                     paths = autodetect_roster_paths()
@@ -123,7 +134,7 @@ def build(app):
                         roster_path.value = paths[0]
                         ui.notify(f"Found: {paths[0]}", type="positive")
                     else:
-                        ui.notify("No JMRI roster found in the usual places.", type="warning")
+                        ui.notify("No JMRI roster found in the usual places. Use Browse... to locate it.", type="warning")
 
                 def test_load() -> None:
                     tmp = Roster()
@@ -212,7 +223,16 @@ def build(app):
             app.reload_roster()
             app.start_capture()
 
-        with ui.row().classes("w-full justify-end gap-2 mt-3"):
-            ui.button("Cancel", on_click=dialog.close).props("flat")
-            ui.button("Save & Connect", on_click=save_and_close, color="primary")
+        with ui.row().classes("w-full justify-between items-center mt-3"):
+            if on_run_wizard:
+                ui.button(
+                    "Run Setup Wizard",
+                    icon="auto_fix_high",
+                    on_click=lambda: (dialog.close(), on_run_wizard()),
+                ).props("flat no-caps")
+            else:
+                ui.label("")
+            with ui.row().classes("gap-2"):
+                ui.button("Cancel", on_click=dialog.close).props("flat")
+                ui.button("Save & Connect", on_click=save_and_close, color="primary")
     return dialog
