@@ -1,6 +1,7 @@
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Callable, Dict, List, Optional
 
 
 @dataclass
@@ -28,18 +29,72 @@ class SlotState:
     last_seen: str = "-"
 
 
+@dataclass
+class Signal:
+    """Structured fact extracted while decoding; consumed by the diagnostics engine."""
+    kind: str
+    data: dict
+
+
+@dataclass
+class SensorState:
+    sensor: int
+    occupied: bool = False
+    since: str = "-"
+    since_mono: float = 0.0
+    changes: int = 0
+
+
+@dataclass
+class ZoneState:
+    zone: int
+    loco: int = 0               # Loco currently reported present (0 = none)
+    present: bool = False
+    since: str = "-"
+    since_mono: float = 0.0
+    last_loco: int = 0          # Most recent loco reported (present or exiting)
+
+
+@dataclass
+class TurnoutState:
+    addr: int
+    state: str = "Unknown"      # CLOSED / THROWN / Unknown  (last COMMANDED state seen on the bus)
+    last_ts: str = "-"
+    last_mono: float = 0.0
+    commands: int = 0
+
+
 class LocoNetDecoder:
-    """Passive LocoNet binary frame parser and DCS52 20-slot state tracker."""
+    """Passive LocoNet binary frame parser, DCS52 20-slot state tracker, and board-state tracker."""
 
     DCS52_MAX_SLOTS = 20
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self.clock = clock
         self.slots: Dict[int, SlotState] = {
             i: SlotState(slot=i) for i in range(1, self.DCS52_MAX_SLOTS + 1)
         }
         self.switch_events: List[PacketEvent] = []
         self.track_power: str = "Unknown"
-        self.alerts: List[str] = []
+
+        # Release 2.x board state
+        self.sensors: Dict[int, SensorState] = {}
+        self.zones: Dict[int, ZoneState] = {}
+        self.loco_zone: Dict[int, int] = {}          # loco address -> zone it is currently in
+        self.turnouts: Dict[int, TurnoutState] = {}
+        self.consist_parent: Dict[int, int] = {}     # slave slot -> master slot (from observed LINK/UNLINK)
+        self.transponding_seen: bool = False
+        self.signals: List[Signal] = []
+
+    # ------------------------------------------------------------------ helpers
+    def _emit(self, kind: str, **data) -> None:
+        self.signals.append(Signal(kind, data))
+        if len(self.signals) > 1000:          # safety cap if no consumer is attached
+            del self.signals[:500]
+
+    def drain_signals(self) -> List[Signal]:
+        out, self.signals = self.signals, []
+        return out
 
     @staticmethod
     def expected_length(opcode: int, second_byte: Optional[int] = None) -> Optional[int]:
@@ -66,6 +121,23 @@ class LocoNetDecoder:
             if s.status in ("In-Use", "Common", "Idle") and s.address > 0
         )
 
+    def _record_turnout(self, sw_addr: int, state: str, ts: str) -> None:
+        t = self.turnouts.setdefault(sw_addr, TurnoutState(addr=sw_addr))
+        t.state = state
+        t.last_ts = ts
+        t.last_mono = self.clock()
+
+    def _note_slot_change(self, slot: int, old: SlotState, new: SlotState) -> None:
+        """Compare slot snapshots and emit SPEEDSTEP / SLOT signals."""
+        if old.address > 0 and old.status != "Free" and new.status != "Free" \
+                and old.address == new.address and old.speed_steps != new.speed_steps:
+            self._emit("SPEEDSTEP", slot=slot, address=new.address, old=old.speed_steps, new=new.speed_steps)
+        self._emit(
+            "SLOT", slot=slot, address=new.address, status=new.status,
+            consist=new.consist, steps=new.speed_steps,
+        )
+
+    # ------------------------------------------------------------------ decode
     def decode(self, pkt: bytes) -> PacketEvent:
         ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
         raw_hex = " ".join(f"{b:02X}" for b in pkt)
@@ -85,12 +157,15 @@ class LocoNetDecoder:
         # Track Power / Global States
         if op == 0x82:
             self.track_power = "OFF"
+            self._emit("POWER", state="OFF")
             return PacketEvent(ts, "L2-LocoNet", "POWER", "-", "Track Power OFF (OPC_GPOFF)", raw_hex)
         if op == 0x83:
             self.track_power = "ON"
+            self._emit("POWER", state="ON")
             return PacketEvent(ts, "L2-LocoNet", "POWER", "-", "Track Power ON (OPC_GPON)", raw_hex)
         if op == 0x85:
             self.track_power = "IDLE / E-STOP"
+            self._emit("POWER", state="IDLE")
             return PacketEvent(ts, "L2-LocoNet", "ALERT", "-", "Global Emergency Stop / Idle (OPC_IDLE)", raw_hex, is_alert=True)
 
         # Locomotive Speed (0xA0)
@@ -100,6 +175,7 @@ class LocoNetDecoder:
             if slot in self.slots:
                 self.slots[slot].speed = spd
                 self.slots[slot].last_seen = ts
+                self._emit("SPEED", slot=slot, address=self.slots[slot].address, speed=spd)
             spd_txt = "STOP" if spd == 0 else ("E-STOP" if spd == 1 else f"Step {spd}")
             return PacketEvent(ts, "L2-LocoNet", "SPEED", addr, f"Slot {slot}: Speed -> {spd_txt}", raw_hex)
 
@@ -133,7 +209,8 @@ class LocoNetDecoder:
         if op in (0xB0, 0xBD) and len(pkt) == 4:
             sw1, sw2 = pkt[1], pkt[2]
             sw_addr = ((sw2 & 0x0F) << 7 | (sw1 & 0x7F)) + 1
-            state = "CLOSED (c)" if (sw2 & 0x20) else "THROWN (t)"
+            closed = bool(sw2 & 0x20)
+            state = "CLOSED (c)" if closed else "THROWN (t)"
             output = "ON" if (sw2 & 0x10) else "OFF"
             ack_suffix = " [ACK]" if op == 0xBD else ""
             ev = PacketEvent(
@@ -142,6 +219,11 @@ class LocoNetDecoder:
             )
             self.switch_events.insert(0, ev)
             self.switch_events = self.switch_events[:250]
+            self._record_turnout(sw_addr, "CLOSED" if closed else "THROWN", ts)
+            if output == "ON":
+                self.turnouts[sw_addr].commands += 1
+            self._emit("SWITCH", addr=sw_addr, state="CLOSED" if closed else "THROWN",
+                       output=output, ack=(op == 0xBD))
             return ev
 
         # Turnout / Switch Sensor Feedback Report (0xB1)
@@ -168,7 +250,15 @@ class LocoNetDecoder:
         if op == 0xB2 and len(pkt) == 4:
             in1, in2 = pkt[1], pkt[2]
             sensor_addr = (((in2 & 0x0F) << 7) | (in1 & 0x7F)) * 2 + (1 if (in2 & 0x20) else 0) + 1
-            state = "HI (Occupied/Active)" if (in2 & 0x10) else "LO (Clear/Inactive)"
+            occupied = bool(in2 & 0x10)
+            state = "HI (Occupied/Active)" if occupied else "LO (Clear/Inactive)"
+            st = self.sensors.setdefault(sensor_addr, SensorState(sensor=sensor_addr))
+            if st.since == "-" or st.occupied != occupied:
+                st.occupied = occupied
+                st.since = ts
+                st.since_mono = self.clock()
+                st.changes += 1
+            self._emit("SENSOR", sensor=sensor_addr, occupied=occupied)
             return PacketEvent(
                 ts, "L2-LocoNet", "SENSOR", f"LS {sensor_addr}",
                 f"Sensor {sensor_addr} -> {state}", raw_hex
@@ -180,7 +270,7 @@ class LocoNetDecoder:
             orig_op = lopc | 0x80
             if orig_op == 0xBF and ack1 == 0x00:
                 msg = "SLOTMAX ALERT: No free locomotive slots available on DCS52!"
-                self.alerts.insert(0, f"[{ts}] {msg}")
+                self._emit("SLOTMAX")
                 return PacketEvent(ts, "L2-LocoNet", "ALERT", "-", msg, raw_hex, is_alert=True)
             return PacketEvent(ts, "L2-LocoNet", "ACK", "-", f"Long ACK for 0x{orig_op:02X}: ack=0x{ack1:02X}", raw_hex, is_idle=True)
 
@@ -189,10 +279,12 @@ class LocoNetDecoder:
             slot, stat = pkt[1], pkt[2]
             status_str, consist_str, ss_str = self._decode_slot_stat(stat)
             if slot in self.slots:
+                old = replace(self.slots[slot])
                 self.slots[slot].status = status_str
                 self.slots[slot].consist = consist_str
                 self.slots[slot].speed_steps = ss_str
                 self.slots[slot].last_seen = ts
+                self._note_slot_change(slot, old, self.slots[slot])
             return PacketEvent(
                 ts, "L2-LocoNet", "SLOT", self._slot_addr_str(slot),
                 f"Slot {slot} Status -> [{status_str}, {ss_str}-step, MU={consist_str}]", raw_hex
@@ -213,6 +305,13 @@ class LocoNetDecoder:
             src, dest = pkt[1], pkt[2]
             verb = "UNLINK" if op == 0xB8 else "LINK"
             prep = "from" if op == 0xB8 else "to"
+            if op == 0xB9:
+                self._emit("LINK", slave=src, master=dest, prev_master=self.consist_parent.get(src, 0))
+                self.consist_parent[src] = dest
+            else:
+                if self.consist_parent.get(src) == dest:
+                    del self.consist_parent[src]
+                self._emit("UNLINK", slave=src, master=dest)
             return PacketEvent(
                 ts, "L2-LocoNet", "SLOT", self._slot_addr_str(src),
                 f"{verb} consist slot {src} {prep} {dest}", raw_hex
@@ -223,12 +322,20 @@ class LocoNetDecoder:
             src, dest = pkt[1], pkt[2]
             if src == 0:
                 summary = f"DISPATCH GET requested (dest={dest})"
+                self._emit("DISPATCH", action="GET", slot=0, dest=dest, address=0)
             elif dest == 0:
                 summary = f"DISPATCH PUT slot {src}"
+                self._emit("DISPATCH", action="PUT", slot=src, dest=0, address=self._slot_addr_int(src))
             elif src == dest:
                 summary = f"Slot {src} NULL move (mark In-Use / Acquire)"
+                s = self.slots.get(src)
+                # A NULL move on a slot we already track as In-Use means another throttle took it over.
+                if s is not None and s.status == "In-Use" and s.address > 0:
+                    summary = f"Slot {src} NULL move on In-Use slot (STEAL / re-acquire)"
+                    self._emit("STEAL", slot=src, address=s.address, consist=s.consist)
             else:
                 summary = f"MOVE slot {src} -> {dest}"
+                self._emit("DISPATCH", action="MOVE", slot=src, dest=dest, address=self._slot_addr_int(src))
             return PacketEvent(ts, "L2-LocoNet", "SLOT", self._slot_addr_str(src), summary, raw_hex)
 
         # Request Slot Data (0xBB)
@@ -260,7 +367,9 @@ class LocoNetDecoder:
             if msg_type in (0, 1):
                 zone = (((d1 & 0x1F) << 7) | (d2 & 0x7F)) + 1
                 loco_addr = (d4 & 0x7F) if d3 == 0x7D else (((d3 & 0x7F) << 7) | (d4 & 0x7F))
-                state = "ENTERED" if (d1 & 0x20) else "EXITED"
+                present = bool(d1 & 0x20)
+                state = "ENTERED" if present else "EXITED"
+                self._track_transponding(zone, loco_addr, present, ts)
                 return PacketEvent(
                     ts, "L2-LocoNet", "TRANSPOND", str(loco_addr),
                     f"Transponding: Loco {loco_addr} {state} Zone {zone}", raw_hex
@@ -292,8 +401,8 @@ class LocoNetDecoder:
             loco_addr = (adr_hi << 7) | adr_lo
             status_str, consist_str, ss_str = self._decode_slot_stat(stat)
 
-            is_alert = False
             if not is_write and slot in self.slots:
+                old = self.slots[slot]
                 self.slots[slot] = SlotState(
                     slot=slot,
                     address=loco_addr,
@@ -305,14 +414,11 @@ class LocoNetDecoder:
                     functions=self._parse_dirf_funcs(dirf),
                     last_seen=ts,
                 )
-
-            if self.active_slot_count >= 18:
-                is_alert = True
-                self.alerts.insert(0, f"[{ts}] High Slot Usage: {self.active_slot_count}/20 DCS52 slots active")
+                self._note_slot_change(slot, old, self.slots[slot])
 
             verb = "Write Slot" if is_write else "Slot"
             summary = f"{verb} {slot} Data: Loco {loco_addr} [{status_str}, {ss_str}-step, MU={consist_str}]"
-            return PacketEvent(ts, "L2-LocoNet", "SLOT", str(loco_addr), summary, raw_hex, is_alert=is_alert)
+            return PacketEvent(ts, "L2-LocoNet", "SLOT", str(loco_addr), summary, raw_hex)
 
         # NMRA DCC Immediate Packet (0xED) - F9-F28, Ops-Mode CV writes, Signal Aspects
         if op == 0xED and len(pkt) >= 11:
@@ -320,6 +426,29 @@ class LocoNetDecoder:
 
         return PacketEvent(ts, "L2-LocoNet", "OTHER", "-", f"Opcode 0x{op:02X} ({len(pkt)} bytes)", raw_hex, is_idle=True)
 
+    # ------------------------------------------------------------------ board tracking
+    def _track_transponding(self, zone: int, loco: int, present: bool, ts: str) -> None:
+        self.transponding_seen = True
+        now = self.clock()
+        z = self.zones.setdefault(zone, ZoneState(zone=zone))
+        prev_zone = None
+        if present:
+            prev_zone = self.loco_zone.get(loco)
+            if prev_zone is not None and prev_zone != zone:
+                pz = self.zones.get(prev_zone)
+                if pz is not None and pz.loco == loco:
+                    pz.loco, pz.present, pz.since, pz.since_mono = 0, False, ts, now
+            z.loco, z.present, z.since, z.since_mono, z.last_loco = loco, True, ts, now, loco
+            self.loco_zone[loco] = zone
+        else:
+            if z.loco == loco:
+                z.loco, z.present, z.since, z.since_mono = 0, False, ts, now
+            if self.loco_zone.get(loco) == zone:
+                del self.loco_zone[loco]
+            z.last_loco = loco
+        self._emit("TRANSPOND", zone=zone, loco=loco, present=present, prev_zone=prev_zone)
+
+    # ------------------------------------------------------------------ static decoders
     @staticmethod
     def _decode_slot_stat(stat: int) -> tuple:
         status_map = {0: "Free", 1: "Common", 2: "Idle", 3: "In-Use"}
@@ -347,8 +476,10 @@ class LocoNetDecoder:
 
     @staticmethod
     def _decode_imm_packet(ts: str, pkt: bytes, raw_hex: str) -> PacketEvent:
+        # REPS byte: bits 4-6 = number of valid IM bytes, bits 0-2 = repeat count (LocoNet PE spec).
+        # NOTE: release 1.x used (reps & 0x0F); verify against real 0xED traffic.
         reps, dhi = pkt[3], pkt[4]
-        n_bytes = min(max(reps & 0x0F, 1), 5)
+        n_bytes = min(max((reps >> 4) & 0x07, 1), 5)
         dcc = [pkt[5 + i] | (0x80 if (dhi & (1 << i)) else 0) for i in range(n_bytes)]
         dcc_hex = " ".join(f"{b:02X}" for b in dcc)
 
@@ -383,6 +514,10 @@ class LocoNetDecoder:
             ts, "L2-LocoNet", "IMM_DCC", addr_str,
             f"DCC Immediate: {desc} [{dcc_hex}]", raw_hex
         )
+
+    def _slot_addr_int(self, slot: int) -> int:
+        s = self.slots.get(slot)
+        return s.address if s else 0
 
     def _slot_addr_str(self, slot: int) -> str:
         if slot in self.slots and self.slots[slot].address > 0:

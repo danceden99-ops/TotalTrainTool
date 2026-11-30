@@ -28,3 +28,15 @@ Thumbs.db
 # IDE / editor folders
 .vscode/
 .idea/
+
+# Local test data, simulation scripts, archives, and draft/reference docs
+simulated_traffic/
+user test data/
+archive/
+README.md.org
+doc/DCC Protocol Sniffer App Development chat thread.pdf
+doc/TotalTrainTool seed summary for next thread.pdf
+doc/TotalTrainTool_Future_Features.md
+doc/TotalTrainTool_Future_Features.pdf
+doc/n_scale_layout_iphone_svg_json_guide_v2.docx
+doc/n_scale_layout_iphone_svg_json_guide_v2.pdf

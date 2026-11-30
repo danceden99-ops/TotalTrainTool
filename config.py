@@ -24,6 +24,8 @@ class AppConfig:
     withrottle_host: str = "192.168.7.1"
     withrottle_port: int = 12090
     lnwi_ssid_note: str = "Dtx1-LnServer_XXXX-7"
+    lnwi_device_limit: int = 4          # LNWI concurrent Wi-Fi client limit
+    lnwi_other_devices: int = 0         # User-entered count of OTHER devices on the LNWI (not observable passively)
 
     # Logging & Display
     log_dir: str = str(APP_DIR / "logs")
@@ -33,6 +35,37 @@ class AppConfig:
     max_log_file_mb: float = 10.0       # Max size (MB) per exported log file / logs folder cap
     hide_idle_traffic: bool = False
     address_filter: str = ""
+    continuous_logging: bool = False    # Append every logged event and alert to daily files as they arrive
+
+    # --- Release 2.x: user interface ---
+    ui_mode: str = "technician"         # "operator" hides DIAGNOSE / FLEET navigation groups
+    alert_strip_lines: int = 3          # Overview "Recent Alerts" strip height (1-4 lines)
+
+    # --- Release 2.x: alerts (Section 2.2) ---
+    max_alerts: int = 500               # Alert history cap
+    alert_collapse_s: float = 60.0      # Repeats of the same alert within this window are merged (x count)
+    slot_warn_threshold: int = 16       # Warning at >= N of 20 slots in use
+    slot_crit_threshold: int = 18       # Critical (SLOTMAX imminent) at >= N
+    steal_contention_count: int = 3     # N steals of the same loco ...
+    steal_contention_window_s: float = 60.0  # ... within this window = contention alert
+    alert_sound_enabled: bool = False   # Default for browser beep (each browser also has a mute toggle)
+    alert_sound_min_severity: str = "warning"  # "info", "warning", or "critical"
+
+    # --- Release 2.x: occupancy & transponding (Section 2.3) ---
+    link_zone_to_sensor: bool = True    # Treat transponding zone N and occupancy sensor N as the same section
+    uncommanded_occ_alert: bool = True  # Alert when a block goes occupied with no recent commanded motion
+    uncommanded_window_s: float = 15.0  # "Recent" motion window
+    occ_settle_s: float = 3.0           # Wait this long after occupancy before judging it unidentified/uncommanded
+    occ_startup_grace_s: float = 10.0   # Ignore occupancy reports this long after capture starts
+    transponding_loss_s: float = 20.0   # Moving loco unseen in any zone this long after leaving one
+    transponding_clear_wait_s: float = 5.0  # Zone cleared but no loco exit report within this time
+
+    # --- Release 2.x: L2<->L3 state correlation (Section 2.1, passive only) ---
+    sync_timeout_s: float = 3.0         # Counterpart message expected on the other layer within this time
+
+    # --- Release 2.x: JMRI roster (Section 6) ---
+    jmri_roster_path: str = ""          # Folder, roster.xml, or exported .csv/.xml (see Setup > Roster)
+    jmri_json_url: str = "http://127.0.0.1:12080/json/roster"  # Optional read-only roster sync (Option B)
 
 
 def load_config() -> AppConfig:

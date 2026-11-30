@@ -1,6 +1,8 @@
+"""TotalTrainTool 2.x - passive DCC / LocoNet operating-board monitor (NiceGUI)."""
 import asyncio
 import csv
 import json
+import logging
 import multiprocessing
 from dataclasses import asdict
 from datetime import datetime
@@ -8,73 +10,141 @@ from pathlib import Path
 from typing import List, Optional
 
 import serial.tools.list_ports
-from nicegui import ui
+from fastapi.responses import FileResponse, Response
+from nicegui import app, ui
+
+import pwa
 
 from config import APP_DIR, AppConfig, load_config, save_config
+from diagnostics import DiagnosticsEngine
 from loconet_decoder import LocoNetDecoder, PacketEvent
+from roster_loader import Roster, fetch_json_roster
+from stream_logger import StreamLogger, enforce_disk_cap, write_alerts_csv
 from transports import (
     DirectUSBTransport,
     LocoNetOverTcpTransport,
     SimulatorTransport,
     WiThrottlePassiveMonitor,
 )
+from ui_pages import alerts_page, layout_view, locos, network, overview, roster_page, setup_dialog, stream
+from ui_pages.common import SEV_BADGE, SEV_RANK, Shell
+from version import __version__
+
+log = logging.getLogger("totaltraintool")
 
 
 class SnifferApp:
+    """Application state and capture logic (shared by every browser tab)."""
+
     def __init__(self) -> None:
         self.cfg: AppConfig = load_config()
         self.decoder = LocoNetDecoder()
+        self.roster = Roster()
+        self.engine = DiagnosticsEngine(self.cfg, self.decoder, self.roster)
+        self.stream_logger = StreamLogger(
+            folder_fn=self._log_dir,
+            cap_fn=lambda: int(float(self.cfg.max_log_file_mb) * 1024 * 1024),
+            on_error=self._logging_failed,
+        )
+        self.stream_logger.set_enabled(self.cfg.continuous_logging)
+        self.engine.log.listener = self.stream_logger.write_alert
         self.events: List[PacketEvent] = []
-        self.paused: bool = False
+        self.version = 0                    # bumps whenever events change (lets pages skip redraws)
+        self.pkt_count = 0
+        self.err_count = 0
         self.l2_transport = None
         self.l3_monitor: Optional[WiThrottlePassiveMonitor] = None
         self.l2_status = "Disconnected"
         self.l3_metrics = {
-            "status": "Disabled",
-            "server_version": "-",
-            "server_type": "-",
-            "heartbeat_sec": "-",
-            "track_power": "-",
-            "latency_ms": "-",
+            "status": "Disabled", "server_version": "-", "server_type": "-",
+            "heartbeat_sec": "-", "track_power": "-", "latency_ms": "-", "rejected": False,
         }
+        self._bg_task: Optional[asyncio.Task] = None
+        self.reload_roster()
 
+    # ------------------------------------------------------------------ roster
+    def reload_roster(self) -> None:
+        self.roster.load(self.cfg.jmri_roster_path)
+        self.engine.set_roster(self.roster)
+        self.version += 1
+
+    async def sync_roster_from_web(self) -> None:
+        try:
+            data = await asyncio.to_thread(fetch_json_roster, self.cfg.jmri_json_url)
+            n = self.roster.load_json_list(data, self.cfg.jmri_json_url)
+            self.engine.set_roster(self.roster)
+            self.version += 1
+            ui.notify(f"Synced {n} locomotives from JMRI web server", type="positive" if n else "warning")
+        except Exception as exc:
+            ui.notify(f"JMRI web server sync failed: {exc}", type="negative")
+
+    def name_for(self, address: str) -> str:
+        if not self.roster.count:
+            return ""
+        return self.roster.name_for(address, "")
+
+    # ------------------------------------------------------------------ logging
+    def _log_dir(self) -> Path:
+        return Path(self.cfg.log_dir) if self.cfg.log_dir else (APP_DIR / "logs")
+
+    def _logging_failed(self, message: str) -> None:
+        self.cfg.continuous_logging = False
+        self.engine.log.add("warning", "logging", "log:error", f"Continuous logging stopped: {message}")
+
+    def set_continuous_logging(self, on: bool) -> None:
+        self.cfg.continuous_logging = bool(on)
+        save_config(self.cfg)
+        self.stream_logger.set_enabled(bool(on))
+
+    # ------------------------------------------------------------------ background engine tick
+    def start_background(self) -> None:
+        async def _loop() -> None:
+            while True:
+                await asyncio.sleep(0.5)
+                self._safe(self.engine.tick)
+                self._safe(self.stream_logger.tick)
+
+        self._bg_task = asyncio.create_task(_loop())
+
+    @staticmethod
+    def _safe(fn, *args) -> None:
+        """Diagnostics must never be able to interrupt capture."""
+        try:
+            fn(*args)
+        except Exception:
+            log.exception("diagnostics error")
+
+    # ------------------------------------------------------------------ capture
     def start_capture(self) -> None:
         self.stop_capture()
         loop = asyncio.get_running_loop()
+        self.engine.reset_session()
 
         if self.cfg.l2_mode == "direct_usb":
             self.l2_transport = DirectUSBTransport(
-                port=self.cfg.com_port,
-                baud=int(self.cfg.baud_rate),
-                rtscts=self.cfg.rtscts,
-                on_packet=self._handle_l2_packet,
-                on_status=self._set_l2_status,
-                loop=loop,
+                port=self.cfg.com_port, baud=int(self.cfg.baud_rate), rtscts=self.cfg.rtscts,
+                on_packet=self._handle_l2_packet, on_status=self._set_l2_status, loop=loop,
             )
         elif self.cfg.l2_mode == "loconet_over_tcp":
             self.l2_transport = LocoNetOverTcpTransport(
-                host=self.cfg.jmri_tcp_host,
-                port=int(self.cfg.jmri_tcp_port),
-                on_packet=self._handle_l2_packet,
-                on_status=self._set_l2_status,
+                host=self.cfg.jmri_tcp_host, port=int(self.cfg.jmri_tcp_port),
+                on_packet=self._handle_l2_packet, on_status=self._set_l2_status,
             )
         else:
             self.l2_transport = SimulatorTransport(
-                on_packet=self._handle_l2_packet,
-                on_status=self._set_l2_status,
+                on_packet=self._handle_l2_packet, on_status=self._set_l2_status,
             )
         self.l2_transport.start()
 
         if self.cfg.l3_enabled:
             self.l3_monitor = WiThrottlePassiveMonitor(
-                host=self.cfg.withrottle_host,
-                port=int(self.cfg.withrottle_port),
-                on_event=self._append_event,
-                on_metrics=self._set_l3_metrics,
+                host=self.cfg.withrottle_host, port=int(self.cfg.withrottle_port),
+                on_event=self._handle_l3_event, on_metrics=self._set_l3_metrics,
             )
             self.l3_monitor.start()
+            self.engine.check_capacity()
         else:
-            self._set_l3_metrics({**self.l3_metrics, "status": "Disabled (enable in Setup)"})
+            self._set_l3_metrics({**self.l3_metrics, "status": "Disabled (enable in Setup)", "rejected": False})
 
         ui.notify("Passive capture started", type="positive")
 
@@ -91,11 +161,21 @@ class SnifferApp:
 
     def _set_l3_metrics(self, metrics: dict) -> None:
         self.l3_metrics = dict(metrics)
+        self._safe(self.engine.on_l3_metrics, self.l3_metrics)
 
     def _handle_l2_packet(self, pkt: bytes) -> None:
         ev = self.decoder.decode(pkt)
+        self.pkt_count += 1
+        if ev.event_type == "ERROR":
+            self.err_count += 1
+        self._safe(self.engine.on_l2, ev)
         self._append_event(ev)
 
+    def _handle_l3_event(self, ev: PacketEvent) -> None:
+        self._safe(self.engine.on_l3, ev)
+        self._append_event(ev)
+
+    # ------------------------------------------------------------------ event log
     def _should_log(self, ev: PacketEvent) -> bool:
         lvl = self.cfg.log_level
         if lvl == "off":
@@ -111,27 +191,25 @@ class SnifferApp:
             self.export_logs("csv", notify=False)
         self.events.clear()
 
+    def clear_events(self) -> None:
+        self.events.clear()
+        self.version += 1
+
     def _append_event(self, ev: PacketEvent) -> None:
-        if self.paused or not self._should_log(ev):
+        if not self._should_log(ev):
             return
+        self.stream_logger.write_event(ev)
         limit = max(100, int(self.cfg.max_log_messages))
         if len(self.events) >= limit:
             self.reset_log(auto_export=self.cfg.auto_export_on_reset)
         self.events.insert(0, ev)
+        self.version += 1
 
     def _enforce_disk_cap(self, out_dir: Path, max_bytes: int) -> None:
-        files = sorted(
-            (p for p in out_dir.glob("dcc_session_*") if p.is_file()),
-            key=lambda p: p.stat().st_mtime,
-        )
-        total = sum(p.stat().st_size for p in files)
-        while files and total > max_bytes:
-            oldest = files.pop(0)
-            total -= oldest.stat().st_size
-            oldest.unlink(missing_ok=True)
+        enforce_disk_cap(out_dir, max_bytes, protect=self.stream_logger.open_files())
 
     def export_logs(self, fmt: str, notify: bool = True) -> None:
-        out_dir = Path(self.cfg.log_dir) if self.cfg.log_dir else (APP_DIR / "logs")
+        out_dir = self._log_dir()
         out_dir.mkdir(parents=True, exist_ok=True)
         max_bytes = max(1, int(float(self.cfg.max_log_file_mb) * 1024 * 1024))
         self._enforce_disk_cap(out_dir, max_bytes)
@@ -155,11 +233,21 @@ class SnifferApp:
             path = out_dir / f"dcc_session_{stamp}.json"
             payload = json.dumps([asdict(e) for e in events_to_write], indent=2)
             while len(payload.encode("utf-8")) > max_bytes and len(events_to_write) > 1:
-                events_to_write = events_to_write[len(events_to_write) // 4 :]
+                events_to_write = events_to_write[len(events_to_write) // 4:]
                 payload = json.dumps([asdict(e) for e in events_to_write], indent=2)
             path.write_text(payload, encoding="utf-8")
         if notify:
             ui.notify(f"Saved {len(events_to_write)} events to {path}", type="positive")
+
+    def export_alerts(self, notify: bool = True) -> Path:
+        out_dir = self._log_dir()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        self._enforce_disk_cap(out_dir, max(1, int(float(self.cfg.max_log_file_mb) * 1024 * 1024)))
+        path = out_dir / f"dcc_alerts_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+        n = write_alerts_csv(path, self.engine.log.all())
+        if notify:
+            ui.notify(f"Saved {n} alerts to {path}", type="positive" if n else "warning")
+        return path
 
     @staticmethod
     def list_com_ports() -> List[str]:
@@ -170,222 +258,224 @@ class SnifferApp:
 app_state = SnifferApp()
 
 
+@app.get("/roster_img/{addr}")
+def roster_image(addr: int):
+    """Serve a roster thumbnail. Only files named by a loaded roster entry are ever served."""
+    entry = app_state.roster.lookup(addr)
+    if entry and entry.image_path and Path(entry.image_path).is_file():
+        return FileResponse(entry.image_path)
+    return Response(status_code=404)
+
+
+pwa.register_routes(app)          # /manifest.webmanifest and the home-screen icons
+
+
+@app.on_startup
+async def _startup() -> None:
+    app_state.start_background()
+
+
+@app.on_shutdown
+def _shutdown() -> None:
+    app_state.stream_logger.close()
+
+
+NAV = [
+    ("OPERATE", False, [("overview", "Overview", "dashboard"), ("locos", "Locos", "train"),
+                        ("layout", "Layout", "grid_view"), ("alerts", "Alerts", "notifications")]),
+    ("DIAGNOSE", True, [("network", "Network", "wifi"), ("stream", "Stream", "list_alt")]),
+    ("FLEET", True, [("roster", "Roster", "badge")]),
+]
+BUILDERS = {
+    "overview": overview, "locos": locos, "layout": layout_view, "alerts": alerts_page,
+    "network": network, "stream": stream, "roster": roster_page,
+}
+
+
 @ui.page("/")
 def main_page() -> None:
     ui.dark_mode().enable()
+    ui.add_head_html(pwa.HEAD_HTML)          # manifest, iOS meta tags, safe areas, compact-layout switch
+    st = app_state
+    shell = Shell(st)
+    setup = setup_dialog.build(st)
+    elog = st.engine.log
+    sound_seen = [elog.sound_version]          # don't replay old alerts when a page is opened
 
-    # --- Setup Dialog ---
-    with ui.dialog() as setup_dialog, ui.card().classes("w-[540px] max-w-full"):
-        ui.label("Connection & Capture Setup").classes("text-lg font-bold")
-        ui.label("Phase 1/2 operates in strict PASSIVE / READ-ONLY mode.").classes("text-xs text-amber-400 mb-2")
+    # ------------------------------------------------------------------ header + banner
+    with ui.header(elevated=False).classes("bg-slate-900 border-b border-slate-700 px-3 py-1"):
+        with ui.column().classes("w-full gap-1"):
+            with ui.row().classes("w-full items-center justify-between no-wrap"):
+                with ui.row().classes("items-center gap-2 no-wrap"):
+                    ui.button(icon="menu", on_click=lambda: drawer.toggle()).props("flat dense round")
+                    ui.label("TotalTrainTool").classes("text-lg font-bold text-white")
+                    ui.badge(f"v{__version__}", color="grey-8").classes("text-xs tt-hide-compact")
+                    ui.badge("PASSIVE / READ-ONLY", color="green").classes("font-mono text-xs gt-xs tt-hide-compact")
+                    l2_badge = ui.badge("L2: Disconnected", color="grey").classes("gt-xs")
+                    l3_badge = ui.badge("L3: Off", color="grey").classes("gt-sm tt-hide-compact")
+                    pwr_badge = ui.badge("Track: Unknown", color="grey")
+                    slot_badge = ui.badge("Slots: 0 / 20", color="blue")
+                    roster_badge = ui.badge("No roster", color="grey").classes("gt-sm tt-hide-compact")
+                with ui.row().classes("items-center gap-1 no-wrap"):
+                    with ui.row().classes("items-center gap-0 no-wrap bg-sky-900 rounded px-2") as focus_row:
+                        focus_lbl = ui.label("").classes("text-xs text-sky-100")
+                        ui.button(icon="close", on_click=shell.clear_selection).props("flat dense round size=xs")
+                    focus_row.set_visibility(False)
+                    with ui.button(icon="devices").props("flat dense round"):
+                        ui.tooltip("Layout: Auto / Compact / Full (remembered on this device)")
+                        with ui.menu():
+                            ui.menu_item("Layout: Auto (by screen width)",
+                                         lambda: ui.run_javascript("ttSetLayout('auto')"))
+                            ui.menu_item("Layout: Always compact",
+                                         lambda: ui.run_javascript("ttSetLayout('on')"))
+                            ui.menu_item("Layout: Always full",
+                                         lambda: ui.run_javascript("ttSetLayout('off')"))
+                    sound_btn = ui.button(icon="volume_off", on_click=lambda: toggle_sound()).props("flat dense round")
+                    with ui.button(icon="notifications", on_click=lambda: shell.navigate("alerts")).props("flat dense round"):
+                        bell_badge = ui.badge("0", color="grey").props("floating")
+                    ui.button("Start", icon="play_arrow", on_click=st.start_capture, color="positive") \
+                        .props("dense").classes("tt-iconbtn")
+                    ui.button("Stop", icon="stop", on_click=st.stop_capture, color="negative") \
+                        .props("dense").classes("tt-iconbtn")
+                    ui.button("Setup", icon="settings", on_click=setup.open, color="primary") \
+                        .props("dense").classes("tt-iconbtn")
+            banner = ui.row().classes("w-full items-center no-wrap bg-red-900 rounded px-3 py-1")
+            with banner:
+                ui.icon("error").classes("text-white")
+                banner_lbl = ui.label("").classes("text-sm font-bold text-white flex-1 truncate")
+                ui.button("Acknowledge", on_click=lambda: ack_banner()).props("dense flat color=white no-caps")
+            banner.set_visibility(False)
 
-        mode_select = ui.select(
-            options={
-                "direct_usb": "Direct DCS52 USB (COM Port)",
-                "loconet_over_tcp": "JMRI LocoNetOverTcp (TCP Socket)",
-                "simulator": "Offline Simulator (Test Mode)",
-            },
-            value=app_state.cfg.l2_mode,
-            label="Layer 2 (LocoNet) Source",
-        ).classes("w-full")
+    # ------------------------------------------------------------------ navigation drawer
+    nav_buttons = {}
+    group_widgets = []
 
-        with ui.column().classes("w-full gap-2") as usb_box:
-            ports = app_state.list_com_ports()
-            if app_state.cfg.com_port not in ports:
-                ports.append(app_state.cfg.com_port)
-            com_select = ui.select(ports, value=app_state.cfg.com_port, label="Windows COM Port").classes("w-full")
-            with ui.row().classes("w-full items-center gap-4"):
-                baud_input = ui.number("Baud Rate", value=app_state.cfg.baud_rate, format="%.0f").classes("w-40")
-                rtscts_switch = ui.switch("Hardware Flow Control (RTS/CTS)", value=app_state.cfg.rtscts)
+    with ui.left_drawer(value=True, bordered=True).props("width=190 breakpoint=900").classes("bg-slate-900 p-2") as drawer:
+        for group, tech_only, items in NAV:
+            widgets = []
+            widgets.append(ui.label(group).classes("text-xs text-slate-500 mt-3 mb-1 px-2"))
+            for key, label, icon in items:
+                b = ui.button(label, icon=icon, on_click=lambda k=key: navigate(k)).props("flat align=left no-caps") \
+                    .classes("w-full")
+                nav_buttons[key] = b
+                widgets.append(b)
+            group_widgets.append((tech_only, widgets))
+        ui.space()
+        tech_switch = ui.switch("Technician view", value=st.cfg.ui_mode == "technician",
+                                on_change=lambda e: set_mode(bool(e.value)))
 
-        with ui.row().classes("w-full gap-2") as tcp_box:
-            jmri_host = ui.input("JMRI Host IP", value=app_state.cfg.jmri_tcp_host).classes("flex-1")
-            jmri_port = ui.number("TCP Port", value=app_state.cfg.jmri_tcp_port, format="%.0f").classes("w-32")
+    # ------------------------------------------------------------------ bottom bar (compact layout only)
+    footer_buttons = {}
+    with ui.footer(elevated=False).classes("bg-slate-900 border-t border-slate-700 p-0 tt-only-compact tt-footer"):
+        with ui.row().classes("w-full no-wrap justify-around items-center gap-0"):
+            for key, label, icon in NAV[0][2]:
+                footer_buttons[key] = ui.button(label, icon=icon, on_click=lambda k=key: navigate(k)) \
+                    .props("flat stack no-caps dense").classes("flex-1")
+            more_btn = ui.button("More", icon="more_horiz").props("flat stack no-caps dense").classes("flex-1")
+            with more_btn:
+                with ui.menu():
+                    for _, _, items in NAV[1:]:
+                        for key, label, icon in items:
+                            ui.menu_item(label, lambda k=key: navigate(k))
 
-        def toggle_l2_boxes() -> None:
-            usb_box.set_visibility(mode_select.value == "direct_usb")
-            tcp_box.set_visibility(mode_select.value == "loconet_over_tcp")
+    # ------------------------------------------------------------------ pages
+    with ui.tab_panels(value="overview").classes("w-full bg-transparent") as panels:
+        refreshers = {}
+        for key, module in BUILDERS.items():
+            with ui.tab_panel(key):
+                refreshers[key] = module.build(st, shell)
 
-        mode_select.on_value_change(lambda _: toggle_l2_boxes())
-        toggle_l2_boxes()
+    def navigate(page: str) -> None:
+        if st.cfg.ui_mode == "operator" and page in ("network", "stream", "roster"):
+            page = "overview"
+        shell.page = page
+        panels.set_value(page)
+        for k, b in nav_buttons.items():
+            b.classes(add="bg-slate-700" if k == page else "", remove="" if k == page else "bg-slate-700")
+        for k, b in footer_buttons.items():
+            b.props(f"color={'sky-3' if k == page else 'white'}")
+        shell.version += 1
 
-        ui.separator().classes("my-2")
-        l3_switch = ui.switch("Enable Layer 3 Passive WiThrottle Monitor (LNWI / JMRI)", value=app_state.cfg.l3_enabled)
-        with ui.row().classes("w-full gap-2"):
-            wt_host = ui.input("LNWI / WiThrottle IP", value=app_state.cfg.withrottle_host).classes("flex-1")
-            wt_port = ui.number("Port", value=app_state.cfg.withrottle_port, format="%.0f").classes("w-32")
-        ssid_note = ui.input("LNWI SSID Note (Reference Only)", value=app_state.cfg.lnwi_ssid_note).classes("w-full")
-        log_dir_input = ui.input("Log Export Folder", value=app_state.cfg.log_dir).classes("w-full")
+    def apply_mode() -> None:
+        technician = st.cfg.ui_mode == "technician"
+        for tech_only, widgets in group_widgets:
+            for w in widgets:
+                w.set_visibility(technician or not tech_only)
+        more_btn.set_visibility(technician)
+        if not technician and shell.page in ("network", "stream", "roster"):
+            navigate("overview")
 
-        ui.separator().classes("my-2")
-        log_level_select = ui.select(
-            options={
-                "verbose": "Verbose (All Packets)",
-                "normal": "Normal (Skip Idle / ACK Noise)",
-                "alerts": "Alerts & Power Only",
-                "off": "Off (Disable Logging)",
-            },
-            value=app_state.cfg.log_level,
-            label="Logging Verbosity",
-        ).classes("w-full")
-        with ui.row().classes("w-full gap-2 items-center"):
-            max_msgs_input = ui.number("Auto-Reset After (Messages)", value=app_state.cfg.max_log_messages, min=100, format="%.0f").classes("flex-1")
-            max_mb_input = ui.number("Max Log Disk Cap (MB)", value=app_state.cfg.max_log_file_mb, min=1, format="%.1f").classes("w-44")
-        auto_export_switch = ui.switch("Auto-save CSV before auto-reset", value=app_state.cfg.auto_export_on_reset)
+    def set_mode(technician: bool) -> None:
+        st.cfg.ui_mode = "technician" if technician else "operator"
+        save_config(st.cfg)
+        apply_mode()
 
-        def save_and_close() -> None:
-            app_state.cfg.l2_mode = mode_select.value
-            app_state.cfg.com_port = com_select.value
-            app_state.cfg.baud_rate = int(baud_input.value)
-            app_state.cfg.rtscts = bool(rtscts_switch.value)
-            app_state.cfg.jmri_tcp_host = jmri_host.value.strip()
-            app_state.cfg.jmri_tcp_port = int(jmri_port.value)
-            app_state.cfg.l3_enabled = bool(l3_switch.value)
-            app_state.cfg.withrottle_host = wt_host.value.strip()
-            app_state.cfg.withrottle_port = int(wt_port.value)
-            app_state.cfg.lnwi_ssid_note = ssid_note.value.strip()
-            app_state.cfg.log_dir = log_dir_input.value.strip() or str(APP_DIR / "logs")
-            app_state.cfg.log_level = log_level_select.value
-            app_state.cfg.max_log_messages = max(100, int(max_msgs_input.value or 2000))
-            app_state.cfg.max_log_file_mb = max(1.0, float(max_mb_input.value or 10.0))
-            app_state.cfg.auto_export_on_reset = bool(auto_export_switch.value)
-            save_config(app_state.cfg)
-            setup_dialog.close()
-            app_state.start_capture()
+    shell.set_navigator(navigate)
+    apply_mode()
+    navigate("overview")
 
-        with ui.row().classes("w-full justify-end gap-2 mt-3"):
-            ui.button("Cancel", on_click=setup_dialog.close).props("flat")
-            ui.button("Save & Connect", on_click=save_and_close, color="primary")
+    # ------------------------------------------------------------------ header actions
+    def ack_banner() -> None:
+        for a in elog.active_critical():
+            elog.ack(a.id)
 
-    # --- Persistent Top Status Bar ---
-    with ui.header().classes("items-center justify-between px-4 py-2 bg-slate-900 border-b border-slate-700"):
-        with ui.row().classes("items-center gap-3"):
-            ui.label("DCC Protocol Sniffer").classes("text-lg font-bold text-white")
-            ui.badge("PASSIVE / READ-ONLY", color="green").classes("font-mono text-xs")
-            l2_badge = ui.badge("L2: Disconnected", color="grey")
-            pwr_badge = ui.badge("Track: Unknown", color="grey")
-            slot_badge = ui.badge("Slots: 0 / 20", color="blue")
+    def toggle_sound() -> None:
+        shell.sound_enabled = not shell.sound_enabled
+        if shell.sound_enabled:
+            ui.run_javascript(alerts_page.beep_js("info"))     # a click is needed to unlock browser audio
 
-        with ui.row().classes("items-center gap-2"):
-            ui.button("Start", icon="play_arrow", on_click=app_state.start_capture, color="positive").props("dense")
-            ui.button("Stop", icon="stop", on_click=app_state.stop_capture, color="negative").props("dense")
-            ui.button("Setup", icon="settings", on_click=setup_dialog.open, color="primary").props("dense")
+    # ------------------------------------------------------------------ periodic refresh
+    def refresh_header() -> None:
+        d = st.decoder
+        l2 = st.l2_status
+        l2_badge.set_text(f"L2: {l2}")
+        l2_badge.props(f"color={'green' if l2.startswith('Connected') else 'red' if 'Error' in l2 else 'grey'}")
 
-    # --- Option 1: Tabbed Workspace ---
-    with ui.tabs().classes("w-full bg-slate-800") as tabs:
-        tab_stream = ui.tab("Live Stream", icon="list_alt")
-        tab_slots = ui.tab("DCS52 Slots (20)", icon="train")
-        tab_wifi = ui.tab("WiThrottle & LNWI", icon="wifi")
-        tab_switch = ui.tab("Switch & OpSw Log", icon="alt_route")
+        l3 = st.l3_metrics.get("status", "Off")
+        l3_badge.set_text("L3: Off" if not st.cfg.l3_enabled else f"L3: {l3[:28]}")
+        l3_badge.props(f"color={'green' if l3.startswith('Connected') else 'grey' if not st.cfg.l3_enabled else 'orange'}")
 
-    with ui.tab_panels(tabs, value=tab_stream).classes("w-full p-4 bg-slate-950"):
-        with ui.tab_panel(tab_stream):
-            with ui.row().classes("w-full items-center justify-between mb-3 gap-3"):
-                with ui.row().classes("items-center gap-3"):
-                    addr_filter = ui.input("Filter Address (e.g. 3 or SW 14)", value=app_state.cfg.address_filter).props("dense outlined clearable").classes("w-56")
-                    hide_idle = ui.checkbox("Hide Idle / ACK Noise", value=app_state.cfg.hide_idle_traffic)
-                    ui.switch("Pause Display", value=False, on_change=lambda e: setattr(app_state, "paused", e.value))
-                with ui.row().classes("gap-2"):
-                    ui.button("Clear", icon="delete_sweep", on_click=lambda: app_state.events.clear()).props("dense flat")
-                    ui.button("Export CSV", icon="download", on_click=lambda: app_state.export_logs("csv")).props("dense outline")
-                    ui.button("Export JSON", icon="code", on_click=lambda: app_state.export_logs("json")).props("dense outline")
+        pwr_badge.set_text(f"Track: {d.track_power}")
+        pwr_badge.props(f"color={'green' if d.track_power == 'ON' else 'red' if d.track_power != 'Unknown' else 'grey'}")
 
-            stream_table = ui.table(
-                columns=[
-                    {"name": "timestamp", "label": "Time", "field": "timestamp", "align": "left"},
-                    {"name": "layer", "label": "Layer", "field": "layer", "align": "left"},
-                    {"name": "event_type", "label": "Type", "field": "event_type", "align": "left"},
-                    {"name": "address", "label": "Address", "field": "address", "align": "left"},
-                    {"name": "summary", "label": "Decoded Message", "field": "summary", "align": "left"},
-                    {"name": "raw_hex", "label": "Raw Hex", "field": "raw_hex", "align": "left"},
-                ],
-                rows=[],
-                pagination=25,
-            ).classes("w-full font-mono text-xs")
+        n = d.active_slot_count
+        slot_badge.set_text(f"Slots: {n} / {d.DCS52_MAX_SLOTS}")
+        slot_badge.props(f"color={'red' if n >= st.cfg.slot_crit_threshold else 'orange' if n >= st.cfg.slot_warn_threshold else 'blue'}")
 
-        with ui.tab_panel(tab_slots):
-            ui.label("DCS52 Zephyr Express 20-Slot Live State").classes("text-base font-semibold mb-2")
-            slot_table = ui.table(
-                columns=[
-                    {"name": "slot", "label": "Slot #", "field": "slot", "align": "left"},
-                    {"name": "address", "label": "Loco Addr", "field": "address", "align": "left"},
-                    {"name": "status", "label": "Status", "field": "status", "align": "left"},
-                    {"name": "consist", "label": "MU / Consist", "field": "consist", "align": "left"},
-                    {"name": "speed_steps", "label": "Steps", "field": "speed_steps", "align": "left"},
-                    {"name": "direction", "label": "Dir", "field": "direction", "align": "left"},
-                    {"name": "speed", "label": "Speed", "field": "speed", "align": "left"},
-                    {"name": "functions", "label": "F0-F4", "field": "functions", "align": "left"},
-                    {"name": "last_seen", "label": "Last Seen", "field": "last_seen", "align": "left"},
-                ],
-                rows=[],
-            ).classes("w-full font-mono text-xs")
+        roster_badge.set_text(f"Roster: {st.roster.count}" if st.roster.count else "No roster")
+        roster_badge.props(f"color={'teal' if st.roster.count else 'grey'}")
 
-        with ui.tab_panel(tab_wifi):
-            ui.label("Layer 3 Passive WiThrottle / LNWI Telemetry").classes("text-base font-semibold mb-3")
-            with ui.row().classes("w-full gap-4 mb-4"):
-                with ui.card().classes("flex-1 bg-slate-900"):
-                    ui.label("Connection Status").classes("text-xs text-slate-400")
-                    wt_status_lbl = ui.label("-").classes("text-sm font-bold")
-                with ui.card().classes("w-48 bg-slate-900"):
-                    ui.label("Server / Protocol").classes("text-xs text-slate-400")
-                    wt_ver_lbl = ui.label("-").classes("text-sm font-bold")
-                with ui.card().classes("w-40 bg-slate-900"):
-                    ui.label("Connect Latency").classes("text-xs text-slate-400")
-                    wt_lat_lbl = ui.label("-").classes("text-sm font-bold")
-                with ui.card().classes("w-40 bg-slate-900"):
-                    ui.label("Heartbeat").classes("text-xs text-slate-400")
-                    wt_hb_lbl = ui.label("-").classes("text-sm font-bold")
+        unacked = elog.unacked_count
+        bell_badge.set_text(str(unacked))
+        bell_badge.props(f"color={SEV_BADGE[elog.unacked_max_severity]}")
+        bell_badge.set_visibility(unacked > 0)
 
-            ui.label(
-                "Note: LNWI supports up to 4 concurrent Wi-Fi devices (192.168.7.1:12090 by default). "
-                "When connected from this PC, 1 of the 4 LNWI device slots is used."
-            ).classes("text-xs text-slate-400")
+        crit = elog.active_critical()
+        banner.set_visibility(bool(crit))
+        if crit:
+            extra = f"  (+{len(crit) - 1} more)" if len(crit) > 1 else ""
+            banner_lbl.set_text(crit[0].message + extra)
 
-        with ui.tab_panel(tab_switch):
-            ui.label("Turnout (SWITCH) & Option Switch (OpSw) History").classes("text-base font-semibold mb-2")
-            switch_table = ui.table(
-                columns=[
-                    {"name": "timestamp", "label": "Time", "field": "timestamp", "align": "left"},
-                    {"name": "address", "label": "Switch / OpSw", "field": "address", "align": "left"},
-                    {"name": "summary", "label": "Action", "field": "summary", "align": "left"},
-                    {"name": "raw_hex", "label": "Raw Hex", "field": "raw_hex", "align": "left"},
-                ],
-                rows=[],
-                pagination=20,
-            ).classes("w-full font-mono text-xs")
+        focus_row.set_visibility(shell.selection.active)
+        if shell.selection.active:
+            focus_lbl.set_text("Focus: " + shell.selection.label(st))
 
-    def refresh_ui() -> None:
-        l2_badge.set_text(f"L2: {app_state.l2_status}")
-        pwr_badge.set_text(f"Track: {app_state.decoder.track_power}")
+        sound_btn.props(f"icon={'volume_up' if shell.sound_enabled else 'volume_off'}")
+        if elog.sound_version != sound_seen[0]:
+            sound_seen[0] = elog.sound_version
+            if shell.sound_enabled and SEV_RANK.get(elog.sound_severity, 0) >= SEV_RANK.get(st.cfg.alert_sound_min_severity, 1):
+                ui.run_javascript(alerts_page.beep_js(elog.sound_severity))
 
-        active_cnt = app_state.decoder.active_slot_count
-        slot_badge.set_text(f"Slots: {active_cnt} / 20")
-        slot_badge.props(f'color={"red" if active_cnt >= 18 else "blue"}')
+    def tick() -> None:
+        try:
+            refresh_header()
+            refreshers[shell.page]()
+        except Exception:
+            log.exception("UI refresh error")
 
-        f_txt = (addr_filter.value or "").strip().lower()
-        filtered = [
-            asdict(e)
-            for e in app_state.events
-            if (not hide_idle.value or not e.is_idle)
-            and (not f_txt or f_txt in e.address.lower() or f_txt in e.summary.lower())
-        ]
-        stream_table.rows = filtered[:200]
-        stream_table.update()
-
-        slot_table.rows = [asdict(s) for s in app_state.decoder.slots.values()]
-        slot_table.update()
-
-        wt_status_lbl.set_text(app_state.l3_metrics["status"])
-        wt_ver_lbl.set_text(f"{app_state.l3_metrics['server_type']} (v{app_state.l3_metrics['server_version']})")
-        wt_lat_lbl.set_text(app_state.l3_metrics["latency_ms"])
-        wt_hb_lbl.set_text(app_state.l3_metrics["heartbeat_sec"])
-
-        switch_table.rows = [asdict(e) for e in app_state.decoder.switch_events[:100]]
-        switch_table.update()
-
-    ui.timer(0.3, refresh_ui)
+    ui.timer(0.3, tick)
 
 
 if __name__ in {"__main__", "__mp_main__"}:
     multiprocessing.freeze_support()
-    ui.run(host="0.0.0.0", port=8080, title="DCC Protocol Sniffer (Passive)", reload=False)
+    ui.run(host="0.0.0.0", port=8080, title=f"TotalTrainTool {__version__} (Passive)", reload=False)

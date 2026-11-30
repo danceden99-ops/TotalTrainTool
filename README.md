@@ -1,20 +1,113 @@
-# TotalTrainTool — Passive DCC Protocol Sniffer & Diagnostic Suite
+# TotalTrainTool 2.x — Passive DCC Operating-Board Monitor & Diagnostic Suite
 
-**TotalTrainTool** is a passive, read-only Windows diagnostic and protocol-sniffing application built with **Python + NiceGUI**. It is tailored for model railroad layouts using a **Digitrax DCS52 Zephyr Express**, a **Digitrax LNWI (LocoNet WiFi Interface)**, and an optional **JMRI** server.
+**TotalTrainTool** is a passive, read-only Windows diagnostic and monitoring application built with **Python + NiceGUI**. It is tailored for model railroad layouts using a **Digitrax DCS52 Zephyr Express**, a **Digitrax LNWI (LocoNet WiFi Interface)**, and an optional **JMRI** server.
 
-The tool runs a local web server on your Windows PC and serves a live tabbed dashboard at `http://localhost:8080` (with a clean upgrade path to view the dashboard from roaming phones/tablets over your home Wi-Fi LAN).
+The tool runs a local web server on your Windows PC and serves a live dashboard at `http://localhost:8080`. It listens on all network interfaces, so a phone or tablet on your home Wi-Fi can open `http://<pc-ip>:8080` (there is **no login** — only use it on a network you trust).
+
+> **Release lineage:** release **1.x** was the original passive sniffer (four flat tabs). Release **2.x** (this version, `2.0.0`) adds the operating-board navigation, alerting, occupancy/transponding tracking, consist views, passive L2↔L3 correlation and JMRI roster integration. A copy of the tested 1.x source is kept in `archive/release_1.x_baseline/`. Please also tag the 1.x commit in git (`git tag v1.x <commit>`) before tagging 2.x.
 
 ---
 
 ## Project Scope & Safety Boundary
 
-* **Approved Scope (Phase 1 & Phase 2):**
-  * **Layer 2 — Control Bus (Digitrax LocoNet):** Captures and decodes LocoNet frames via the DCS52 rear USB port or JMRI's `LocoNetOverTcp` server. Tracks the DCS52's 20-slot table, `SLOTMAX` exhaustion, `STEAL`/`DISPATCH` events, consist/MU state, speed-step modes (14/28/128), `SWITCH` turnout commands, and `OpSw` activity.
-  * **Layer 3 — Network & Throttle (WiThrottle / LNWI):** Passively connects to the LNWI (`192.168.7.1:12090` by default) or JMRI WiThrottle server to monitor connection reachability, handshake latency, server version, heartbeat interval, track power status, and 4-device LNWI capacity issues.
-* **Out of Scope (Not Approved):**
-  * **Phase 3 / Layer 1 (Raw Track Signal Capture):** Any hardware build requiring an external `6N137` optocoupler and microcontroller tapping `RAIL A/B` or `PROG A/B` is excluded.
-* **Strict Passive / Read-Only Mode:**
-  * Phase 1 and Phase 2 contain **zero transmit code** for LocoNet or the rails, ensuring live trains, slots, and option switches cannot be disrupted during diagnostics.
+* **Strict Passive / Read-Only Mode:** the application contains **zero transmit code** for LocoNet or the rails. The WiThrottle monitor only *reads* what the server pushes to it, and the optional roster sync performs read-only HTTP `GET` requests against the JMRI web server. Nothing can change slots, turnouts, option switches or locomotive state.
+* **Layer 2 — Control Bus (Digitrax LocoNet):** captures and decodes LocoNet frames via the DCS52 rear USB port or JMRI's `LocoNetOverTcp` server.
+* **Layer 3 — Network & Throttle (WiThrottle / LNWI):** passively connects to the LNWI (`192.168.7.1:12090` by default) or a JMRI WiThrottle server.
+* **Out of scope:** Layer 1 raw track-signal capture (external optocoupler hardware) and anything that would require transmitting (command round-trip probing, throttle emulation).
+
+---
+
+## What's New in 2.x
+
+### Navigation (left rail, grouped by task)
+
+| Group | Page | What it shows |
+| :--- | :--- | :--- |
+| **OPERATE** | **Overview** (home) | Slot gauge, track power, occupied blocks, link health, active locomotives, and a **Recent Alerts** strip (1–4 lines, newest first; click a line to open it in the Alerts page) |
+| | **Locos** | 20-slot table with roster names, thumbnails and function labels, plus a **Consists** tree view |
+| | **Layout** | **Occupancy** tiles, **Transponding** zones, **Turnouts** state and history |
+| | **Alerts** | Full filterable alert history, acknowledge, details, optional browser beep |
+| **DIAGNOSE** | **Network** | LNWI/WiThrottle telemetry, capacity, and L2↔L3 correlation statistics |
+| | **Stream** | The 1.x raw decoded message log (now with a roster **Name** column) |
+| **FLEET** | **Roster** | Loaded JMRI roster, unrostered addresses, speed-step (CV29) mismatches |
+
+* **Header:** passive badge, L2/L3 status, track power, slot gauge, roster count, alert bell (unacknowledged count), sound toggle, focus-filter chip, Start / Stop / Setup.
+* **Critical banner:** appears under the header only while a critical condition is active (e.g. slot exhaustion, SLOTMAX, LNWI rejection); **Acknowledge** dismisses it.
+* **Shared focus:** clicking a loco, turnout, sensor/zone or alert narrows the Stream and Turnout history to that item. Clear it with the **✕** in the header.
+* **Technician / Operator switch** (bottom of the rail) hides the DIAGNOSE and FLEET groups for people who only want the layout views.
+
+### Alerts (all passive)
+
+| Alert | Trigger |
+| :--- | :--- |
+| Slot starvation | Warning at `slot_warn_threshold` (default 16), critical at `slot_crit_threshold` (18), critical at 20/20; separate **SLOTMAX** alert on a refused locomotive request; "recovered" notice when usage returns to normal |
+| Steal | A `NULL move` (`0xBA` with source = destination) on a slot already tracked as **In-Use**; escalates to **critical** if the loco is in a consist |
+| Steal contention | N steals of the same loco within a time window (default 3 in 60 s) |
+| Dispatch | Dispatch PUT / GET (informational) |
+| Speed-step edit | A slot's speed-step mode changes (14 / 28 / 128) while the loco is in use |
+| Consist | Link / unlink events; **conflict** when a slot is re-linked to a different master |
+| Uncommanded occupancy | A block goes occupied with no locomotive commanded to move recently and no transponding loco identified |
+| Unidentified occupancy | Block occupied, no transponding loco (only once transponding has been seen) |
+| Transponding loss | A moving loco leaves a zone and is not seen in any zone within the timeout, or a zone clears without the loco reporting an exit |
+| L2↔L3 sync | A power/turnout change seen on one layer has no counterpart on the other within the timeout (see below) |
+| LNWI capacity | You enter the number of *other* devices on the LNWI; the app warns when this PC plus those devices reach the 4-device limit. A server that closes the connection immediately is reported as a **possible** client-limit rejection |
+| Roster | Address not in the roster (address 3 is called out as the decoder factory default); slot speed-step mode disagrees with roster `CV29` |
+
+Repeated alerts are merged into one line with a count (`x6`). History is capped (`max_alerts`).
+
+### Passive L2↔L3 correlation (Section 2.1)
+
+A passive monitor only sees what the WiThrottle server sends **to this PC's own connection** — it cannot see other throttles' commands. The Network page therefore compares **state the server broadcasts** (track power, turnouts) with the same state appearing on LocoNet, records which layer led and the latency, and counts matches/misses. A miss only raises an alert after that kind of update has been seen working at least once, so servers that never broadcast turnouts don't generate false alarms. True command round-trip timing, "where the drop happened", and Net-number shifts across multiple LNWIs are **not observable passively** and are intentionally not attempted.
+
+### JMRI roster (Section 6)
+
+Set **Setup → Roster → Roster path** to any of: the JMRI folder, a `roster.xml`, a JMRI **`.roster` / `.zip` export archive**, a copied roster folder, or an exported `.csv` / `.json`. Archives are extracted (XML and image files only, with a zip-slip guard) into a temporary cache folder. **Auto-detect** looks in `%USERPROFILE%\JMRI` and `%USERPROFILE%\.jmri`. The optional **Sync from JMRI web server** button reads `http://127.0.0.1:12080/json/roster` (read-only). Roster data supplies names, function labels (`F0–F28`), thumbnails, `CV29` speed-step capability, `CV61` transponding flag and `CV15/16` lock state.
+
+### Logs and exports
+
+Nothing is written to disk unless you ask for it. Files go to the **Log Export Folder** (`log_dir` in Setup → Logging); the folder is created on first use.
+
+| File | How it is made | Contents |
+| :--- | :--- | :--- |
+| `dcc_session_<date>_<time>.csv` / `.json` | **Stream → Export CSV / JSON** (or automatically before the in-memory log resets, if *Auto-save CSV before auto-reset* is on) | The events currently held in the Stream log |
+| `dcc_alerts_<date>_<time>.csv` | **Alerts → Export alerts** | Every alert in history, oldest first: first/last seen (full date and time), severity, category, message, count, acknowledged |
+| `dcc_stream_<YYYYMMDD>.csv` | **Continuous log** switch (Stream page or Setup → Logging) | Every event that passes the *Logging Verbosity* filter, appended as it arrives, one file per day |
+| `dcc_alertlog_<YYYYMMDD>.csv` | Same switch | Every alert and every repeat of an alert (`new` = 1 for the first occurrence) |
+
+Continuous files rotate to `_p2`, `_p3`, ... when they reach a quarter of the disk cap (at least 1 MB), and the folder is trimmed oldest-first to **Max Log Disk Cap (MB)**; the file being written is never deleted. If the folder cannot be written, continuous logging switches itself off and raises a warning alert. It is off by default. Avoid pointing it at a cloud-synced folder (e.g. Google Drive), because the sync client will keep re-uploading the growing file.
+
+### iPhone / iPad over your home Wi-Fi (PWA-style, plain HTTP)
+
+Open `http://<pc-ip>:8080` in **Safari**, tap **Share → Add to Home Screen**. The app then launches full-screen from its own icon (no Safari bars), with dark status bar, safe-area padding around the notch / home indicator, and a tablet/phone layout.
+
+* **Layout switch** (header button with the devices icon): **Auto** (default; compact layout below 900 px wide, so a phone or a portrait iPad is compact and desktop browsers are unchanged), **Always compact**, **Always full**. The choice is remembered per browser/device.
+* **Compact layout:** bottom navigation bar (Overview / Locos / Layout / Alerts / More), cards stack full width, secondary badges and table columns are hidden, header buttons become icons.
+* **Sound:** iOS only allows audio after a tap. The first touch on the page unlocks it; the speaker button in the header also plays a test beep when you turn sound on.
+* **Limits over plain HTTP** (iOS requires HTTPS for these): no service worker, **no push notifications, no offline mode, and no screen wake-lock** — the screen will still auto-lock and background tabs freeze, so alerts only sound while the app is open. Set *Settings → Display & Brightness → Auto-Lock → Never* (or use Guided Access) on a wall-mounted iPad.
+* Give the PC a **DHCP reservation** in your router so `<pc-ip>` never changes, otherwise the home-screen icon will stop working when the address changes.
+* Not yet verified on a real iPhone/iPad; please report layout problems.
+
+---
+
+## Verification Status (please read)
+
+| Area | Status |
+| :--- | :--- |
+| Decoder state tracking, alert engine, correlation logic, roster parsing | **Unit-tested** with synthetic data (`tests/`, 47 tests, 1 skipped when FastAPI is absent) |
+| Simulator scenario → every alert type | **Replayed and verified** in virtual time |
+| NiceGUI pages | Built and exercised against a mock UI; **needs a first real run in a browser** to confirm layout/styling. The iOS/compact layout (`pwa.py`, bottom nav) is likewise untested on a real iPhone/iPad |
+| **JMRI roster parsing** | Written from the documented JMRI layout; unit-tested on **synthetic** files, including the ZIP `.roster` export layout. Not yet run against your real 50 MB export — run `python roster_loader.py "user test data\JRMI Complete Roster as of July 26.roster"` and check the summary |
+| **WiThrottle message formats** (`PPA`, `PTA`, `PTL`) | Based on published protocol notes; **unverified** against a real LNWI/JMRI capture |
+| `0xED` (DCC immediate) packet byte count | Changed from 1.x to use REPS bits 4–6 per the LocoNet spec; verify against real `0xED` traffic |
+| Consist chain direction (`0xB9` slave → master) | Assumed from the LocoNet spec; verify with a real consist |
+| Transponding zone number vs. sensor number | Assumed equal (`link_zone_to_sensor`); switch off in Setup if your detectors number them differently |
+
+### Behavior changes from 1.x
+* Connection errors (`USB Error: …`, `TCP Error: …`) now **stay visible** instead of being replaced by "Disconnected".
+* **Pause** is now **Freeze display** on the Stream page: capture and exports keep running (1.x discarded events while paused).
+* The old per-packet "slots ≥ 18" alert is replaced by the threshold alerts above.
+* The simulator is now a scripted ~90-second scenario that exercises every alert; with it you can demo the whole app without hardware.
+* The Stream filters (address text, hide idle) are now remembered in `sniffer_config.json`.
 
 ---
 
@@ -23,57 +116,59 @@ The tool runs a local web server on your Windows PC and serves a live tabbed das
 You do **not** need to connect your Windows PC via both DCS52 USB and LNWI Wi-Fi at the same time. **TotalTrainTool** adapts to whichever connection mode(s) you enable in the runtime **Setup** dialog:
 
 ### Is LNWI Wi-Fi Needed When Connected via DCS52 USB?
-* **No.** When your Windows PC is connected to the DCS52's rear USB port (or connected to JMRI's `LocoNetOverTcp` server), the app already receives the complete **Layer 2 (LocoNet)** stream. Because the LNWI translates every mobile throttle command onto LocoNet, all mobile throttle speed, direction, function, and turnout actions are captured in full over Layer 2 without joining the LNWI Wi-Fi.
-* *(Note: If JMRI is running on the same PC and occupying the DCS52 USB COM port, close JMRI for Direct USB mode or use JMRI `LocoNetOverTcp` mode to share the stream without a COM port conflict.)*
+* **No.** When your Windows PC is connected to the DCS52's rear USB port (or to JMRI's `LocoNetOverTcp` server), the app already receives the complete **Layer 2 (LocoNet)** stream. Because the LNWI translates every mobile throttle command onto LocoNet, all mobile throttle speed, direction, function, and turnout actions are captured in full over Layer 2 without joining the LNWI Wi-Fi.
+* *(If JMRI is running on the same PC and occupying the DCS52 USB COM port, close JMRI for Direct USB mode or use JMRI `LocoNetOverTcp` mode to share the stream without a COM port conflict.)*
 
 ### What Extra Data Is Available With Both USB and Wi-Fi Connected?
-Enabling the **Layer 3 Passive WiThrottle Monitor** alongside **Layer 2 (DCS52 USB)** adds network- and socket-level telemetry that USB LocoNet capture alone cannot see:
-* **Layer 3 Socket & Session Metrics:** Connection reachability to the LNWI (`192.168.7.1:12090` by default) or JMRI WiThrottle server, TCP handshake latency (`ms`), server software/protocol version, and heartbeat interval.
-* **WiThrottle-Level Power & Protocol State:** Track power state (`ON` / `OFF` / `Unknown`) and server protocol messages as reported at the WiThrottle TCP layer.
-* **Cross-Layer & Capacity Diagnostics:** Side-by-side Layer 3 WiThrottle events and Layer 2 LocoNet frames to help diagnose Wi-Fi/bridge behavior and detect when an LNWI rejects connections at its 4-device limit.
+Enabling the **Layer 3 Passive WiThrottle Monitor** alongside **Layer 2** adds:
+* **Socket & session metrics:** reachability, TCP connect latency, server software/protocol version, heartbeat interval.
+* **WiThrottle-level power state** and server protocol messages.
+* **Cross-layer diagnostics:** the L2↔L3 correlation above and LNWI capacity/rejection hints.
 
 ### Connection Topology Comparison
 
 | Setup Scenario | DCS52 USB Needed? | LNWI Wi-Fi Needed? | Data & Telemetry Captured |
 | :--- | :--- | :--- | :--- |
-| **1. Direct DCS52 USB Only** *(Recommended starting mode)* | Yes (PC to DCS52 rear USB, JMRI closed) | No | Full Layer 2 LocoNet traffic: all 20 DCS52 slots, `SLOTMAX`/`STEAL`/`DISPATCH`, MU consists, `SWITCH` turnouts, `OpSw` changes, and **all mobile throttle commands** translated onto LocoNet by the LNWI |
-| **2. JMRI `LocoNetOverTcp` Only** | No (JMRI holds the USB port) | No | Full Layer 2 LocoNet traffic relayed over TCP port `1234` concurrently with JMRI, plus optional Layer 3 telemetry if pointing WiThrottle at JMRI |
-| **3. Direct USB + LNWI Wi-Fi** | Yes | Yes (PC joined to `Dtx1-LnServer_XXXX-7`) | Full Layer 2 LocoNet traffic **plus** Layer 3 LNWI reachability, TCP handshake latency, server version, heartbeat interval, WiThrottle track power state, and 4-device limit checks |
-| **4. Offline Simulator** | No | No | Built-in synthetic LocoNet frames for verifying the UI, filters, and exports offline |
+| **1. Direct DCS52 USB Only** *(Recommended starting mode)* | Yes (PC to DCS52 rear USB, JMRI closed) | No | Full Layer 2 traffic: slots, `SLOTMAX`/steal/dispatch, consists, turnouts, occupancy, transponding, and all mobile-throttle commands translated onto LocoNet |
+| **2. JMRI `LocoNetOverTcp` Only** | No (JMRI holds the USB port) | No | Full Layer 2 relayed over TCP port `1234`, plus optional Layer 3 if WiThrottle points at JMRI |
+| **3. Direct USB + LNWI Wi-Fi** | Yes | Yes (PC joined to `Dtx1-LnServer_XXXX-7`) | Layer 2 **plus** Layer 3 telemetry and correlation |
+| **4. Offline Simulator** | No | No | Scripted synthetic traffic for demos and UI checks |
 
 ### Operational Notes for LNWI Wi-Fi
-* **LNWI 4-Device Limit:** Each LNWI supports up to **4 concurrent Wi-Fi devices**. Connecting your Windows PC to the LNWI Wi-Fi uses **1 of those 4 slots**, leaving 3 slots for mobile throttles.
-* **LNWI Traffic Visibility & Routing:** Joining the LNWI Wi-Fi creates a dedicated point-to-point link to `192.168.7.1:12090`; it does not mirror raw TCP packets from other phones and does not route Internet/WAN traffic. If using a single Wi-Fi adapter on Windows, uncheck *Connect automatically* on your home Wi-Fi profile during testing so Windows does not drop the LNWI SSID.
-
----
-
-## Key Features Implemented
-
-* **Tabbed Web Interface (NiceGUI):**
-  * **Persistent Status Bar:** Displays the locked `PASSIVE / READ-ONLY` badge, Layer 2 connection status, Track Power state, live DCS52 slot gauge (`X / 20`, turning red at 18+), and **Start / Stop / Setup** controls.
-  * **Tab 1 — Live Stream:** Unified chronological log of Layer 2 (LocoNet) and Layer 3 (WiThrottle) events with live address/text filtering, idle/ACK noise suppression, pause/resume, and one-click **CSV** and **JSON** session export.
-  * **Tab 2 — DCS52 Slots (20):** Real-time 20-row slot table tracking locomotive address, status (`Free`, `Common`, `Idle`, `In-Use`), MU/Consist role, speed-step mode (`14`, `28`, `128`), direction, speed, and functions (`F0–F4`).
-  * **Tab 3 — WiThrottle & LNWI:** Live connection cards for status, protocol version, handshake latency, and heartbeat interval.
-  * **Tab 4 — Switch & OpSw Log:** Dedicated history of turnout (`SWITCH`) and Option Switch (`OpSw`) commands.
-* **Runtime Setup Menu (`sniffer_config.json`):**
-  * Launches with zero hard-coded layout details.
-  * Automatically scans available Windows COM ports.
-  * Lets the user switch at runtime between **Direct DCS52 USB (COM Port)**, **JMRI `LocoNetOverTcp` (TCP Socket)**, and **Offline Simulator (Test Mode)**, and optionally enable the **Layer 3 Passive WiThrottle Monitor**.
+* **LNWI 4-Device Limit:** an LNWI supports up to **4 concurrent Wi-Fi devices**. Connecting your PC uses **1 of the 4**, leaving 3 for throttles. The app cannot observe how many others are connected — enter that number in Setup.
+* **Traffic visibility:** joining the LNWI Wi-Fi creates a point-to-point link to `192.168.7.1:12090`; it does not mirror other phones' traffic and does not route Internet traffic. With a single Wi-Fi adapter, uncheck *Connect automatically* on your home Wi-Fi profile during testing so Windows does not drop the LNWI SSID.
 
 ---
 
 ## Project Directory Contents
 
-| File | Purpose |
+| Path | Purpose |
 | :--- | :--- |
-| `app.py` | Main NiceGUI web server, tabbed UI, runtime Setup dialog, and CSV/JSON log exporter |
-| `config.py` | Loads and saves runtime user settings to `sniffer_config.json` |
-| `loconet_decoder.py` | Passive LocoNet binary frame parser, XOR checksum validator, DCS52 20-slot state tracker, and Switch/OpSw decoder |
-| `transports.py` | Selectable Layer 2 readers (Direct USB COM, JMRI `LocoNetOverTcp`, Offline Simulator) and Layer 3 passive WiThrottle monitor |
-| `requirements.txt` | Python package dependencies (`nicegui`, `pyserial`) |
-| `Run_TotalTrainTool.bat` | One-click Windows launcher that sets up a local virtual environment, installs dependencies, and starts `app.py` |
-| `doc/DCC_Architecture_Summary_Figure.jpg` | Visual diagram of the 3-layer DCC/LocoNet/WiThrottle architecture and diagnostic tap points |
-| `doc/TotalTrainTool End-User Testing & Data Collection Guide.pdf` | End-user testing, setup, and log collection guide |
+| `app.py` | NiceGUI app shell: application state/capture logic, header, alert banner, navigation rail, timers, sound, log export |
+| `ui_pages/` | One module per page (`overview`, `locos`, `layout_view`, `alerts_page`, `network`, `stream`, `roster_page`), plus `setup_dialog.py` and shared `common.py` |
+| `diagnostics.py` | Alert log, alert rules (slots, steal, consist, occupancy, transponding, roster) and L2↔L3 correlation engine |
+| `loconet_decoder.py` | LocoNet frame parser, 20-slot tracker, plus sensor / transponding / turnout / consist state and a signal queue |
+| `l3_parser.py` | Passive WiThrottle message interpreter (`PPA`, `PTA`, `PTL`) — **unverified** |
+| `roster_loader.py` | Read-only JMRI roster loader (folder / XML / `.roster` ZIP export / CSV / JSON / web JSON); `python roster_loader.py <path>` prints a quick summary |
+| `replay_capture.py` | Offline tool: replays a saved session CSV through the 2.x decoder and alert engine and prints a report |
+| `transports.py` | Layer 2 readers (USB COM, `LocoNetOverTcp`, scripted Simulator) and the passive WiThrottle monitor |
+| `config.py` | Loads/saves `sniffer_config.json` |
+| `stream_logger.py` | Continuous daily CSV logging of events and alerts, alert export, and log-folder disk cap |
+| `pwa.py` | Home-screen manifest, generated icons, iOS meta tags, safe-area CSS, compact-layout switch, iOS audio unlock |
+| `version.py` | Release number (`2.0.0`) |
+| `tests/test_core.py`, `tests/test_pwa.py` | Unit tests (no NiceGUI needed) |
+| `archive/release_1.x_baseline/` | Copy of the tested 1.x source |
+| `simulated_traffic/` | LocoNet test data, generator and JMRI replay instructions |
+| `doc/` | Roadmap, layout guide, testing guide and architecture figure |
+| `requirements.txt` | `nicegui`, `pyserial` |
+| `Run_TotalTrainTool.bat` | One-click Windows launcher (creates a venv, installs dependencies, starts `app.py`) |
+
+### Running the tests
+
+```powershell
+python -m unittest discover -s tests -v
+python replay_capture.py "path\to\dcc_session_XXXX.csv" --roster "path\to\roster"
+```
 
 ---
 
@@ -82,29 +177,21 @@ Enabling the **Layer 3 Passive WiThrottle Monitor** alongside **Layer 2 (DCS52 U
 ### 1. Operating System & Browser
 * **Windows 10 or Windows 11 (64-bit)**
 * Any modern web browser (**Microsoft Edge**, **Google Chrome**, or **Firefox**)
-* **Internet connection** is required **only once** during initial setup to install Python and its packages (not needed if running the standalone `TotalTrainTool.exe` release). After setup, the tool runs completely offline on `localhost`.
+* An internet connection is required **only once** to install Python and its packages (not needed for the standalone `TotalTrainTool.exe` release). After setup the tool runs offline.
 
-### 2. Install Python 3.10+ (Required When Running From Source)
-TotalTrainTool requires **Python 3.10 or newer** (which includes `pip` and `venv`).
-
-**Option A — Install via Windows Package Manager (`winget`) (Recommended):**
-Open **PowerShell** or **Command Prompt** and run:
-
+### 2. Install Python 3.10+ (When Running From Source)
 ```powershell
 winget install -e --id Python.Python.3.12
 ```
-
-**Option B — Direct Installer:**
-Download the 64-bit Windows installer from [python.org/downloads](https://www.python.org/downloads/) and ensure **"Add python.exe to PATH"** is checked during installation.
+or download the 64-bit installer from [python.org/downloads](https://www.python.org/downloads/) with **"Add python.exe to PATH"** checked.
 
 ### 3. Install Python Supporting Libraries
-The required Python libraries listed in `requirements.txt` are:
-* `nicegui>=2.0.0` (Local FastAPI/WebSocket web UI framework)
-* `pyserial>=3.5` (Windows USB COM port serial reader and port scanner)
+* `nicegui>=2.0.0` (local FastAPI/WebSocket web UI framework)
+* `pyserial>=3.5` (Windows USB COM port reader and port scanner)
 
-**Automatic Install (Easiest):** Double-click **`Run_TotalTrainTool.bat`**. On first run, it automatically creates a local virtual environment at `%LOCALAPPDATA%\TotalTrainTool\venv` (keeping cloud-synced folders fast by not syncing `venv` files) and installs `requirements.txt`.
+**Automatic:** double-click **`Run_TotalTrainTool.bat`** (creates `%LOCALAPPDATA%\TotalTrainTool\venv` and installs `requirements.txt`).
 
-**Manual Install via PowerShell:** If you prefer to set up the environment manually, run the following commands in **PowerShell**:
+**Manual (PowerShell):**
 
 ```powershell
 python -m venv "$env:LOCALAPPDATA\TotalTrainTool\venv"
@@ -114,17 +201,14 @@ pip install -r requirements.txt
 python app.py
 ```
 
-### 4. DCS52 USB Serial Driver Check (Built into Windows 10/11)
-When you connect your Windows PC to the rear **USB** port of the **Digitrax DCS52**, Windows 10/11 automatically assigns a standard USB Serial COM port. To check which COM port was assigned, run in PowerShell:
-
+### 4. DCS52 USB Serial Driver Check
 ```powershell
 Get-PnpDevice -Class Ports -Status OK | Format-Table FriendlyName, Status
 ```
+(or **Device Manager → Ports (COM & LPT)**).
 
-*(You can also check **Device Manager → Ports (COM & LPT)**.)*
-
-### 5. Optional: JMRI & Java (Only if Using `LocoNetOverTcp` Mode)
-If you want to run **JMRI** and **TotalTrainTool** at the same time on the same Windows PC, Windows will not allow both programs to open the DCS52 USB COM port simultaneously. Instead:
-1. Open **JMRI** (which requires Java 11 or 17).
-2. In JMRI's top menu, select **LocoNet → Start LocoNetOverTcp Server** (default TCP port `1234`).
-3. In TotalTrainTool's **Setup** dialog, select **JMRI LocoNetOverTcp (TCP Socket)** pointing to `127.0.0.1:1234`.
+### 5. Optional: JMRI & Java (Only for `LocoNetOverTcp` Mode)
+1. Open **JMRI** (Java 11 or 17).
+2. **LocoNet → Start LocoNetOverTcp Server** (default TCP port `1234`).
+3. In TotalTrainTool **Setup**, choose **JMRI LocoNetOverTcp (TCP Socket)** at `127.0.0.1:1234`.
+4. For roster sync, enable JMRI's web server (default port `12080`).

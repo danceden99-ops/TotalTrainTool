@@ -1,9 +1,8 @@
 import asyncio
-import random
 import threading
 import time
 from datetime import datetime
-from typing import Callable, Optional
+from typing import Callable, List, Optional, Tuple
 import serial
 
 from loconet_decoder import PacketEvent
@@ -41,6 +40,7 @@ class DirectUSBTransport:
             self._thread.join(timeout=1.5)
 
     def _run(self) -> None:
+        failed = False
         try:
             with serial.Serial(
                 port=self.port,
@@ -74,9 +74,12 @@ class DirectUSBTransport:
                                 buf.clear()
                                 expected_len = None
         except Exception as exc:
+            failed = True
             self.loop.call_soon_threadsafe(self.on_status, f"USB Error: {exc}")
         finally:
-            self.loop.call_soon_threadsafe(self.on_status, "Disconnected")
+            # Keep the error text visible: only report a plain "Disconnected" after a clean stop.
+            if not failed:
+                self.loop.call_soon_threadsafe(self.on_status, "Disconnected")
 
 
 class LocoNetOverTcpTransport:
@@ -104,6 +107,7 @@ class LocoNetOverTcpTransport:
 
     async def _run(self) -> None:
         writer = None
+        failed = False
         try:
             self.on_status(f"Connecting to {self.host}:{self.port}...")
             reader, writer = await asyncio.wait_for(
@@ -125,15 +129,22 @@ class LocoNetOverTcpTransport:
         except asyncio.CancelledError:
             pass
         except Exception as exc:
+            failed = True
             self.on_status(f"TCP Error: {exc}")
         finally:
             if writer:
                 writer.close()
-            self.on_status("Disconnected")
+            if not failed:
+                self.on_status("Disconnected")
 
 
 class SimulatorTransport:
-    """Generates realistic DCS52 LocoNet frames for offline UI testing."""
+    """Scripted DCS52 scenario for offline testing of the 2.x operating-board features.
+
+    One ~2.5 minute cycle repeats: a transponded run through zones 1-3 (ending with loss of transponding),
+    a steal / contention burst, consist link conflicts, a speed-step edit, a power cycle, an uncommanded
+    occupancy event, and a slot-exhaustion ramp ending in SLOTMAX.
+    """
 
     def __init__(
         self,
@@ -144,12 +155,83 @@ class SimulatorTransport:
         self.on_status = on_status
         self._task: Optional[asyncio.Task] = None
 
+    # ---------------------------------------------------------------- packet builders
     @staticmethod
-    def _with_chk(data: list[int]) -> bytes:
+    def _with_chk(data: List[int]) -> bytes:
         chk = 0xFF
         for b in data:
             chk ^= b
         return bytes(data + [chk])
+
+    @staticmethod
+    def _slot(slot: int, addr: int, stat: int = 0x33, spd: int = 0, dirf: int = 0x10) -> bytes:
+        return SimulatorTransport._with_chk(
+            [0xE7, 0x0E, slot, stat, addr & 0x7F, spd, dirf, 0x07, 0x00, addr >> 7, 0x00, 0x00, 0x00]
+        )
+
+    @staticmethod
+    def _sensor(n: int, occupied: bool) -> bytes:
+        raw = n - 1
+        in2 = 0x40 | ((raw & 1) << 5) | (0x10 if occupied else 0) | ((raw >> 8) & 0x0F)
+        return SimulatorTransport._with_chk([0xB2, (raw >> 1) & 0x7F, in2])
+
+    @staticmethod
+    def _transpond(zone: int, loco: int, present: bool) -> bytes:
+        z = zone - 1
+        d1 = (0x20 if present else 0) | ((z >> 7) & 0x1F)
+        d3, d4 = (0x7D, loco) if loco < 128 else ((loco >> 7) & 0x7F, loco & 0x7F)
+        return SimulatorTransport._with_chk([0xD0, d1, z & 0x7F, d3, d4])
+
+    @staticmethod
+    def _switch(addr: int, closed: bool, on: bool) -> bytes:
+        sw = addr - 1
+        sw2 = ((sw >> 7) & 0x0F) | (0x20 if closed else 0) | (0x10 if on else 0)
+        return SimulatorTransport._with_chk([0xB0, sw & 0x7F, sw2])
+
+    def _cycle(self) -> List[Tuple[float, List[bytes]]]:
+        c, S = self._with_chk, SimulatorTransport
+        steps: List[Tuple[float, List[bytes]]] = []
+
+        def add(delay: float, *pkts: bytes) -> None:
+            steps.append((delay, list(pkts)))
+
+        # A. Transponded run, ends outside detection while still moving (-> transponding-loss alert)
+        add(1.0, c([0xA0, 4, 40]))
+        add(1.0, S._transpond(1, 4014, True), S._sensor(1, True))
+        add(1.5, S._switch(14, False, True), S._switch(14, False, False))
+        add(1.5, S._sensor(1, False), S._transpond(1, 4014, False), S._transpond(2, 4014, True), S._sensor(2, True))
+        add(1.5, S._switch(14, True, True), S._switch(14, True, False))
+        add(1.5, S._sensor(2, False), S._transpond(2, 4014, False), S._transpond(3, 4014, True), S._sensor(3, True))
+        add(1.5, S._sensor(3, False), S._transpond(3, 4014, False))
+        for _ in range(23):
+            add(1.0, c([0xA0, 4, 40]))
+        add(1.0, c([0xA0, 4, 0]))
+        # B. Steal burst on slot 4 (-> steal + contention alerts)
+        for _ in range(3):
+            add(2.0, c([0xBA, 4, 4]))
+        # C. Consist link, conflicting re-link, unlink
+        add(1.5, c([0xB9, 3, 2]))
+        add(2.0, c([0xB9, 3, 4]))
+        add(1.5, c([0xB8, 3, 4]))
+        # F. Speed-step status edit on slot 1 and back
+        add(1.5, c([0xB5, 1, 0x32]))
+        add(1.5, c([0xB5, 1, 0x33]))
+        # G. Power cycle
+        add(1.5, c([0x82]))
+        add(3.0, c([0x83]))
+        # D. Quiet period, then occupancy with nothing commanded (-> uncommanded occupancy alert)
+        for _ in range(12):
+            add(1.0)
+        add(5.0, S._sensor(7, True))
+        add(3.0, S._sensor(7, False))
+        # E. Slot exhaustion ramp, SLOTMAX, then recovery
+        for s in range(5, 21):
+            add(0.4, S._slot(s, 200 + s))
+        add(2.0, c([0xB4, 0x3F, 0x00]))
+        for s in range(20, 4, -1):
+            add(0.3, c([0xB5, s, 0x03]))
+        add(6.0)
+        return steps
 
     def start(self) -> None:
         self._task = asyncio.create_task(self._run())
@@ -163,32 +245,22 @@ class SimulatorTransport:
         try:
             self.on_packet(self._with_chk([0x83]))
             seed_slots = [
-                (1, 0x33, 3, 0, 0x10, 0),
-                (2, 0x3B, 0x45, 42, 0x11, 0x20),
-                (3, 0x73, 0x12, 42, 0x00, 0x05),
+                (1, 3, 0x33, 0, 0x10),          # factory-default address 3
+                (2, 4165, 0x3B, 42, 0x11),      # TOP of a consist
+                (3, 658, 0x73, 42, 0x00),       # consist sub-member
+                (4, 4014, 0x33, 0, 0x10),       # the "transponded" loco
             ]
-            for slot, stat, adr_lo, spd, dirf, adr_hi in seed_slots:
-                pkt = self._with_chk([0xE7, 0x0E, slot, stat, adr_lo, spd, dirf, 0x07, 0x00, adr_hi, 0x00, 0x00, 0x00])
-                self.on_packet(pkt)
+            for slot, addr, stat, spd, dirf in seed_slots:
+                self.on_packet(self._slot(slot, addr, stat, spd, dirf))
+            for n in (1, 2, 3, 7):
+                self.on_packet(self._sensor(n, False))
 
-            step = 0
+            cycle = self._cycle()
             while True:
-                await asyncio.sleep(1.2)
-                step += 1
-                choice = step % 4
-                if choice == 0:
-                    spd = random.randint(10, 80)
-                    self.on_packet(self._with_chk([0xA0, 1, spd]))
-                elif choice == 1:
-                    sw_num = random.choice([1, 2, 14, 17])
-                    sw1 = (sw_num - 1) & 0x7F
-                    sw2 = 0x30 if (step % 2 == 0) else 0x10
-                    self.on_packet(self._with_chk([0xB0, sw1, sw2]))
-                elif choice == 2:
-                    dirf = random.choice([0x10, 0x11, 0x30, 0x14])
-                    self.on_packet(self._with_chk([0xA1, 2, dirf]))
-                else:
-                    self.on_packet(self._with_chk([0xBF, 0x00, 0x03]))
+                for delay, packets in cycle:
+                    for p in packets:
+                        self.on_packet(p)
+                    await asyncio.sleep(delay)
         except asyncio.CancelledError:
             pass
         finally:
@@ -196,7 +268,13 @@ class SimulatorTransport:
 
 
 class WiThrottlePassiveMonitor:
-    """Passive Layer 3 TCP listener for LNWI (192.168.7.1:12090) or JMRI WiThrottle."""
+    """Passive Layer 3 TCP listener for LNWI (192.168.7.1:12090) or JMRI WiThrottle.
+
+    Sends nothing: it only reads whatever the server pushes to this connection.
+    Note it still occupies one of the LNWI's client connections while connected.
+    """
+
+    REJECT_WINDOW_S = 5.0
 
     def __init__(
         self,
@@ -227,24 +305,36 @@ class WiThrottlePassiveMonitor:
             "heartbeat_sec": "-",
             "track_power": "-",
             "latency_ms": "-",
+            "rejected": False,
         }
         self.on_metrics(metrics)
+        lines_rx = 0
         try:
             t0 = time.perf_counter()
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.port), timeout=5.0
             )
-            metrics["latency_ms"] = f"{(time.perf_counter() - t0) * 1000:.1f} ms"
+            connected_at = time.perf_counter()
+            metrics["latency_ms"] = f"{(connected_at - t0) * 1000:.1f} ms"
             metrics["status"] = f"Connected ({self.host}:{self.port})"
             self.on_metrics(metrics)
 
             while True:
                 line = await reader.readline()
                 if not line:
+                    # Server closed the socket. Closing straight away with no data is how an LNWI at its
+                    # client limit behaves, but this is a heuristic - it cannot be confirmed passively.
+                    if lines_rx == 0 and (time.perf_counter() - connected_at) < self.REJECT_WINDOW_S:
+                        metrics["status"] = "Closed by server immediately (possible LNWI client limit)"
+                        metrics["rejected"] = True
+                    else:
+                        metrics["status"] = "Disconnected (closed by server)"
+                    self.on_metrics(metrics)
                     break
                 msg = line.decode("utf-8", errors="ignore").strip()
                 if not msg:
                     continue
+                lines_rx += 1
                 ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
                 if msg.startswith("VN"):
                     metrics["server_version"] = msg[2:]
