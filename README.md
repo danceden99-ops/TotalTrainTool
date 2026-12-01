@@ -1,23 +1,43 @@
-# TotalTrainTool 2.x — Passive DCC Operating-Board Monitor & Diagnostic Suite
+# TotalTrainTool 3.x — Passive DCC Operating-Board Monitor & Diagnostic Suite
 
 **TotalTrainTool** is a passive, read-only Windows diagnostic and monitoring application built with **Python + NiceGUI**. It is tailored for model railroad layouts using a **Digitrax DCS52 Zephyr Express**, a **Digitrax LNWI (LocoNet WiFi Interface)**, and an optional **JMRI** server.
 
-The tool runs a local web server on your Windows PC and serves a live dashboard at `http://localhost:8080`. It listens on all network interfaces, so a phone or tablet on your home Wi-Fi can open `http://<pc-ip>:8080` (there is **no login** — only use it on a network you trust).
+The tool runs a local web server on your Windows PC and serves a live dashboard at `http://localhost:8080`. It listens on all network interfaces, so a phone or tablet on your home Wi-Fi can open `http://<pc-ip>:8080` (there is **no login**, so only use it on a network you trust).
 
-> **Release lineage:** release **1.x** was the original passive sniffer (four flat tabs). Release **2.x** (this version, `2.0.0`) adds the operating-board navigation, alerting, occupancy/transponding tracking, consist views, passive L2↔L3 correlation and JMRI roster integration. A copy of the tested 1.x source is kept in `archive/release_1.x_baseline/`. Please also tag the 1.x commit in git (`git tag v1.x <commit>`) before tagging 2.x.
+> **Release lineage:** **1.x** was the original passive sniffer (four flat tabs). **2.x** added the operating-board navigation, alerting, occupancy and transponding tracking, consist views, passive Layer 2 / Layer 3 correlation and JMRI roster integration. **3.x** (this version, `3.0.0`) adds **AI-assisted analysis** of the data the app collects. A copy of the tested 1.x source is kept in `archive/release_1.x_baseline/`.
 
 ---
 
 ## Project Scope & Safety Boundary
 
 * **Strict Passive / Read-Only Mode:** the application contains **zero transmit code** for LocoNet or the rails. The WiThrottle monitor only *reads* what the server pushes to it, and the optional roster sync performs read-only HTTP `GET` requests against the JMRI web server. Nothing can change slots, turnouts, option switches or locomotive state.
+* **The only things that change anything** are PC-side actions you click: joining Wi-Fi, auto-connect toggles, deleting log files, and the Windows startup entry.
 * **Layer 2 — Control Bus (Digitrax LocoNet):** captures and decodes LocoNet frames via the DCS52 rear USB port or JMRI's `LocoNetOverTcp` server.
 * **Layer 3 — Network & Throttle (WiThrottle / LNWI):** passively connects to the LNWI (`192.168.7.1:12090` by default) or a JMRI WiThrottle server.
-* **Out of scope:** Layer 1 raw track-signal capture (external optocoupler hardware) and anything that would require transmitting (command round-trip probing, throttle emulation).
+* **Out of scope:** raw track-signal capture (external optocoupler hardware) and anything that would require transmitting (command round-trip probing, throttle emulation).
 
 ---
 
-## What's New in 2.x
+## What's New in 3.x
+
+### Analysis (DIAGNOSE → Analysis)
+
+The Analysis page has three layers, from local to optional AI. **(1) Local analysis** (data source, session digest, log viewer) runs entirely on your PC with no AI, no account and no key. **(2) Gemini-assisted analysis by copy and paste** (release 3.0): the page builds a prompt and you paste it into Gemini yourself. **(3) An in-app Gemini chat** using your own key is planned and not built yet. Nothing on the page sends data to Google; the page labels which parts are local.
+
+1. **Data source.** *Saved logs* is the default: pick one or more stream and alert log files from your log folder (the newest of each is pre-selected). Switch to *Live buffer* for what is in memory now (only the newest events are kept), or press **Save live buffer to logs, then analyze** to write the buffer to files and analyze those. **Download selected** saves a log file to the device you are using (for example an iPad's Files app).
+2. **Session digest.** Packet count and time range, event types, alert totals by severity and category, the most important alerts, track-power events, the busiest locomotives with their JMRI roster names, turnout command and throw counts, decode-error count, and addresses seen that are not in your roster (address 3, the decoder factory default, is called out).
+3. **Ask a question.** Use a quick-prompt button (summarize, why did a loco stop, which turnouts are chattering, when did we hit capacity, explain the alerts) or type your own. Mention a locomotive address, slot or turnout number and the prompt focuses on the events involving it; otherwise it includes alert, error and power events. In both cases it also includes the events around each alert (30 s before to 10 s after), with repeated identical events merged. The prompt tells Gemini to treat the data as real, to separate what the data shows from what it infers and from general advice, and to end with a list of its assumptions.
+4. **Prompt preview and handoff.** The preview shows exactly what you would paste. IP addresses, Wi-Fi names, file paths and keys are always removed; roster names and function labels are included unless you turn **Include JMRI roster names** off. **Copy prompt**, **Open gemini.google.com** and **Download prompt (.md)** work from the PC and from a tablet or phone. Copy and download run inside your tap so iPadOS Safari allows them; if copying is blocked, press and hold the preview text and choose Copy.
+5. **Log viewer.** Searchable, paged tables of the loaded events (with a roster Name column) and alerts.
+6. **Google account and API key help.** An expandable panel explains how to get a free Google AI Studio key, the usual reasons a key fails (work or school accounts blocked by an administrator, regions without the free tier, restricted or deleted keys, typos or extra spaces, quota used up, a PC joined only to the LNWI Wi-Fi), and notes that signing in at gemini.google.com is optional here. TotalTrainTool never sees your Google sign-in.
+7. **Word report.** **Build report (.docx)** under the digest makes a formatted report (see below). It is local, with no AI.
+8. **Stream shortcut.** **Send to Analysis** on the Stream page opens the Analysis page and carries your address filter into the question.
+
+Notes: free Gemini accounts may use pasted content to improve Google's products, so check your account's data settings first. Event times in the logs are time-of-day only; alert logs carry full dates. Settings in `sniffer_config.json`: `ai_include_roster`, `ai_max_rows` (event rows in a prompt, default 150), `gemini_api_key` and `gemini_model`.
+
+**AI key and model (Setup → AI Assistant).** Optional, and only needed for the planned in-app chat. Paste a free Google AI Studio key on the PC itself (the field is not available from tablets or phones). The app fixes common paste mistakes (spaces or line breaks before or after the key, quotation marks, a `NAME=` prefix, hidden characters), tells you what it changed, and flags a key that has a space inside it or was pasted twice. The key's length and format are not judged, because Google's key formats vary; only **Test key** decides whether a key works. **Test key** asks Google which models the key can use and reports in plain words whether the key is accepted, rejected, restricted, rate-limited, or could not reach Google. The model list comes from Google at the time you test, is never built into the program, and you choose the model. At start-up the app warns if the saved model is no longer offered. The key is stored only in `sniffer_config.json`, is shown only as a masked value, and is redacted from Submit Logs. Testing sends only your key to Google.
+
+**Coming next (planned):** the in-app chat itself, working from the PC only; tablets and phones keep copy, download and Open Gemini. See `doc/TotalTrainTool_AI_Assistant_Design_Plan_Version_3_Revised.md`.
 
 ### Navigation (left rail, grouped by task)
 
@@ -27,14 +47,16 @@ The tool runs a local web server on your Windows PC and serves a live dashboard 
 | | **Locos** | 20-slot table with roster names, thumbnails and function labels, plus a **Consists** tree view |
 | | **Layout** | **Occupancy** tiles, **Transponding** zones, **Turnouts** state and history |
 | | **Alerts** | Full filterable alert history, acknowledge, details, optional browser beep |
-| **DIAGNOSE** | **Network** | LNWI/WiThrottle telemetry, capacity, and L2↔L3 correlation statistics |
-| | **Stream** | The 1.x raw decoded message log (now with a roster **Name** column) |
+| **DIAGNOSE** | **WiThrottle** | LNWI/WiThrottle telemetry, capacity, and Layer 2 / Layer 3 correlation statistics |
+| | **Stream** | The raw decoded message log (with a roster **Name** column) |
+| | **Analysis** | Local session digest, Word report and log viewer, plus a prompt builder for Gemini (new in 3.0) |
 | **FLEET** | **Roster** | Loaded JMRI roster, unrostered addresses, speed-step (CV29) mismatches |
+| **SYSTEM** | **Housekeeping** | Log and CSV files plus saved prompt copies and reports, storage used against your limit, full folder paths with Open folder buttons (PC only), select and delete |
 
 * **Header:** passive badge, L2/L3 status, track power, slot gauge, roster count, alert bell (unacknowledged count), sound toggle, focus-filter chip, Start / Stop / Setup.
-* **Critical banner:** appears under the header only while a critical condition is active (e.g. slot exhaustion, SLOTMAX, LNWI rejection); **Acknowledge** dismisses it.
+* **Critical banner:** appears under the header only while a critical condition is active (for example slot exhaustion, SLOTMAX, LNWI rejection); **Acknowledge** dismisses it.
 * **Shared focus:** clicking a loco, turnout, sensor/zone or alert narrows the Stream and Turnout history to that item. Clear it with the **✕** in the header.
-* **Technician / Operator switch** (bottom of the rail) hides the DIAGNOSE and FLEET groups for people who only want the layout views.
+* **Technician / Operator switch** (bottom of the rail) hides the DIAGNOSE, FLEET and SYSTEM groups for people who only want the layout views.
 
 ### Alerts (all passive)
 
@@ -55,13 +77,13 @@ The tool runs a local web server on your Windows PC and serves a live dashboard 
 
 Repeated alerts are merged into one line with a count (`x6`). History is capped (`max_alerts`).
 
-### Passive L2↔L3 correlation (Section 2.1)
+### Passive Layer 2 ↔ Layer 3 correlation
 
-A passive monitor only sees what the WiThrottle server sends **to this PC's own connection** — it cannot see other throttles' commands. The Network page therefore compares **state the server broadcasts** (track power, turnouts) with the same state appearing on LocoNet, records which layer led and the latency, and counts matches/misses. A miss only raises an alert after that kind of update has been seen working at least once, so servers that never broadcast turnouts don't generate false alarms. True command round-trip timing, "where the drop happened", and Net-number shifts across multiple LNWIs are **not observable passively** and are intentionally not attempted.
+A passive monitor only sees what the WiThrottle server sends **to this PC's own connection**; it cannot see other throttles' commands. The WiThrottle page therefore compares **state the server broadcasts** (track power, turnouts) with the same state appearing on LocoNet, records which layer led and the latency, and counts matches and misses. A miss only raises an alert after that kind of update has been seen working at least once, so servers that never broadcast turnouts don't generate false alarms. True command round-trip timing, "where the drop happened", and Net-number shifts across multiple LNWIs are **not observable passively** and are intentionally not attempted.
 
-### JMRI roster (Section 6)
+### JMRI roster
 
-Set **Setup → Roster → Roster path** to any of: the JMRI folder, a `roster.xml`, a JMRI **`.roster` / `.zip` export archive**, a copied roster folder, or an exported `.csv` / `.json`. Archives are extracted (XML and image files only, with a zip-slip guard) into a temporary cache folder. **Auto-detect** looks in `%USERPROFILE%\JMRI` and `%USERPROFILE%\.jmri`. The optional **Sync from JMRI web server** button reads `http://127.0.0.1:12080/json/roster` (read-only). Roster data supplies names, function labels (`F0–F28`), thumbnails, `CV29` speed-step capability, `CV61` transponding flag and `CV15/16` lock state.
+Set **Setup → Roster → Roster path** to any of: the JMRI folder, a `roster.xml`, a JMRI **`.roster` / `.zip` export archive**, a copied roster folder, or an exported `.csv` / `.json`. Archives are extracted (XML and image files only, with a zip-slip guard) into a temporary cache folder. **Auto-detect** looks in `%USERPROFILE%\JMRI` and `%USERPROFILE%\.jmri`. The optional **Sync from JMRI web server** button reads `http://127.0.0.1:12080/json/roster` (read-only). Roster data supplies names, function labels (`F0–F28`), thumbnails, `CV29` speed-step capability, `CV61` transponding flag and `CV15/16` lock state, and feeds the AI digest.
 
 ### Logs and exports
 
@@ -69,12 +91,24 @@ Nothing is written to disk unless you ask for it. Files go to the **Log Export F
 
 | File | How it is made | Contents |
 | :--- | :--- | :--- |
-| `dcc_session_<date>_<time>.csv` / `.json` | **Stream → Export CSV / JSON** (or automatically before the in-memory log resets, if *Auto-save CSV before auto-reset* is on) | The events currently held in the Stream log |
-| `dcc_alerts_<date>_<time>.csv` | **Alerts → Export alerts** | Every alert in history, oldest first: first/last seen (full date and time), severity, category, message, count, acknowledged |
+| `dcc_session_<date>_<time>.csv` / `.json` | **Stream → Export CSV / JSON** (or automatically before the in-memory log resets, if *Auto-save CSV before auto-reset* is on, or from Analysis → *Save live buffer to logs*) | The events currently held in the Stream log |
+| `dcc_alerts_<date>_<time>.csv` | **Alerts → Export alerts** (or Analysis → *Save live buffer to logs*) | Every alert in history, oldest first: first/last seen (full date and time), severity, category, message, count, acknowledged |
 | `dcc_stream_<YYYYMMDD>.csv` | **Continuous log** switch (Stream page or Setup → Logging) | Every event that passes the *Logging Verbosity* filter, appended as it arrives, one file per day |
 | `dcc_alertlog_<YYYYMMDD>.csv` | Same switch | Every alert and every repeat of an alert (`new` = 1 for the first occurrence) |
 
-Continuous files rotate to `_p2`, `_p3`, ... when they reach a quarter of the disk cap (at least 1 MB), and the folder is trimmed oldest-first to **Max Log Disk Cap (MB)**; the file being written is never deleted. If the folder cannot be written, continuous logging switches itself off and raises a warning alert. It is off by default. Avoid pointing it at a cloud-synced folder (e.g. Google Drive), because the sync client will keep re-uploading the growing file.
+Continuous files rotate to `_p2`, `_p3`, ... when they reach a quarter of the disk cap (at least 1 MB). The **stored-CSV limit** (Setup → Logging, default 100 MB, 0 = no limit) checks the stream, alert-log and alert-export CSVs every 5 minutes; over the limit, a prompt offers to delete the oldest files, and nothing is deleted without your approval. The **Housekeeping** page lists the files and lets you tick and delete them (files in use are protected, and only managed log file names can be deleted). It also lists the saved Gemini prompt copies (`ai_prompts`) and Analysis reports (`ai_reports`), which do not count toward the CSV limit. The page shows the full path of each folder and has **Open log folder / Open prompt copies / Open reports** buttons that open File Explorer there. These work only for a browser on the PC itself (loopback, or the PC's own LAN address); from a tablet or another computer the buttons are turned off and a note says so, because they would open Explorer on the PC, not on your device. Continuous logging is off by default. If the folder cannot be written, continuous logging switches itself off and raises a warning alert. Avoid pointing the log folder at a cloud-synced folder (for example Google Drive), because the sync client will keep re-uploading the growing file.
+
+### Setup, network and tray features
+
+* **First-run wizard** (shown when no `sniffer_config.json` exists): probes Layer 2, Layer 3 and the roster, then has an optional **AI Assistant** step (the Google AI Studio key, with Test key and the live model list; skip it if you have no key), an optional **Windows Tray & Startup** step (both off by default), and the logging and firewall step. Every optional step has a Skip button.
+* **Layer 2 defaults to Disabled.** Nothing is captured until you choose Simulator, Direct USB or JMRI TCP in Setup. When the Simulator is active the header badge turns orange ("SIMULATOR (not live)") and an amber banner says the traffic is scripted.
+* **PC network panel (Setup → Connection → Layer 3):** shows Ethernet / Wi-Fi adapters with IPv4 address, gateway, link status and current SSID; **Scan** lists nearby Wi-Fi networks (LNWI SSIDs are called out); **Join selected network** (with password when needed); **Stop auto-connecting to current network** stops Windows jumping back to the home LAN when the LNWI drops. These change only this PC's Wi-Fi settings. A green / orange / red **LNWI connection indicator** sits at the top of the Layer 3 setup area.
+* **Wi-Fi scan needs Windows Location access.** On Windows 11 24H2 and newer, Windows refuses to list nearby Wi-Fi networks unless **Settings → Privacy & security → Location** has *Location services* **and** *Let desktop apps access your location* turned on. If a scan finds nothing, the app explains the cause and offers an **Open Location settings** button. Wi-Fi scans, joins and LNWI status changes are written to `totaltraintool.log`.
+* **Tray app (Setup → System):** run as a tray icon that supervises the web server. RED = Layer 2 not connected / server stopped, YELLOW = Layer 2 OK but Layer 3 or roster missing, GREEN = Layer 2 + Layer 3 + roster. Double-click opens the web interface; right-click: Start/Stop web server, Open configuration folder, Quit. Needs `pystray` and `Pillow` (in `requirements.txt`). Command-line flags: `--server` (headless web server), `--boot` (no browser pop-up), `--no-tray` (ignore the tray setting).
+* **Start with Windows** (off by default) adds a per-user startup entry.
+* **Analysis report (Word).** The **Build report (.docx)** button under the session digest creates a formatted Word report from the local analysis, with no AI and nothing sent anywhere: when and where the data was collected, a summary of findings, the alerts in a colour-coded table, tables of locos, turnouts, sensors, transponding and event types, and samples of the relevant events (the events around each warning or critical alert, and power/error events, with repeats merged; never the whole log). It follows the roster-names switch and removes IP addresses, Wi-Fi names, paths and keys. The file is saved in `ai_reports` inside your log folder (newest 20 kept) and downloads through the browser, including from a tablet. The program log records its file name and counts.\n* **Prompts sent to Gemini are saved locally.** Each time you press Copy prompt, Open gemini.google.com or Download prompt, the exact (already scrubbed) prompt is saved in `ai_prompts` inside your log folder (newest 50 kept) and the program log records its file name, size, event-row and alert counts, alert categories and a short id. These copies are not part of Submit Logs. The prompt tells Gemini to treat the data as real, to keep observed facts, inferences and general advice apart, and to finish with an ASSUMPTIONS list. Besides power and error rows, it includes each alert's neighbouring events (30 s before to 10 s after, for the same loco when the alert names one), with repeated identical events merged.
+* **What the program log records for the AI features.** `totaltraintool.log` gets short status lines only: key test result (status, HTTP code, model count, milliseconds), paste fixes applied, settings saved (key new/cleared/unchanged, model name), the start-up model check, Analysis page actions (data source, prompt size and row count, Copy / Open Gemini / Download presses, log downloads) and a one-line Setup Wizard summary. It never contains the key, the prompt, your question text or log content.
+* **Submit Logs** sends a sanitized zip to the developer through **Forminit** first (up to 20 MB) and falls back to staticforms (4.3 MB limit). Keys are never in source: they come from the `TTT_FORMINIT_KEY` / `TTT_FORMINIT_FORM` / `TTT_STATICFORMS_KEY` environment variables or a git-ignored `_secrets.py` (see `_secrets.example.py`). The release workflow writes `_secrets.py` from the repository secrets `SECRET_FORMINIT_API`, `SECRET_FORMINIT_TTT_FORM` and `STATICFORMS_API_KEY`. Every attempt and its result is written to `totaltraintool.log`.
 
 ### iPhone / iPad over your home Wi-Fi (PWA-style, plain HTTP)
 
@@ -83,9 +117,9 @@ Open `http://<pc-ip>:8080` in **Safari**, tap **Share → Add to Home Screen**. 
 * **Layout switch** (header button with the devices icon): **Auto** (default; compact layout below 900 px wide, so a phone or a portrait iPad is compact and desktop browsers are unchanged), **Always compact**, **Always full**. The choice is remembered per browser/device.
 * **Compact layout:** bottom navigation bar (Overview / Locos / Layout / Alerts / More), cards stack full width, secondary badges and table columns are hidden, header buttons become icons.
 * **Sound:** iOS only allows audio after a tap. The first touch on the page unlocks it; the speaker button in the header also plays a test beep when you turn sound on.
-* **Limits over plain HTTP** (iOS requires HTTPS for these): no service worker, **no push notifications, no offline mode, and no screen wake-lock** — the screen will still auto-lock and background tabs freeze, so alerts only sound while the app is open. Set *Settings → Display & Brightness → Auto-Lock → Never* (or use Guided Access) on a wall-mounted iPad.
+* **Limits over plain HTTP** (iOS requires HTTPS for these): no service worker, **no push notifications, no offline mode, and no screen wake-lock**. The screen will still auto-lock and background tabs freeze, so alerts only sound while the app is open. Set *Settings → Display & Brightness → Auto-Lock → Never* (or use Guided Access) on a wall-mounted iPad.
 * Give the PC a **DHCP reservation** in your router so `<pc-ip>` never changes, otherwise the home-screen icon will stop working when the address changes.
-* Not yet verified on a real iPhone/iPad; please report layout problems.
+* An iPad joined only to the LNWI Wi-Fi has no internet and cannot reach the PC's home-LAN address; for the Analysis handoff it must be on a network that can reach the PC and the internet.
 
 ---
 
@@ -93,63 +127,52 @@ Open `http://<pc-ip>:8080` in **Safari**, tap **Share → Add to Home Screen**. 
 
 | Area | Status |
 | :--- | :--- |
-| Decoder state tracking, alert engine, correlation logic, roster parsing | **Unit-tested** with synthetic data (`tests/`, 47 tests, 1 skipped when FastAPI is absent) |
+| Decoder state tracking, alert engine, correlation logic, roster parsing, AI digest | **Unit-tested** with synthetic data (`tests/`); the digest is also run against a real capture when one is present |
 | Simulator scenario → every alert type | **Replayed and verified** in virtual time |
-| NiceGUI pages | Built and exercised against a mock UI; **needs a first real run in a browser** to confirm layout/styling. The iOS/compact layout (`pwa.py`, bottom nav) is likewise untested on a real iPhone/iPad |
-| **JMRI roster parsing** | Written from the documented JMRI layout; unit-tested on **synthetic** files, including the ZIP `.roster` export layout. Not yet run against your real 50 MB export — run `python roster_loader.py "user test data\JRMI Complete Roster as of July 26.roster"` and check the summary |
+| NiceGUI pages | Built and syntax-checked; **need a real run in a browser** to confirm layout and styling. This includes the new Analysis page. The iOS / compact layout (`pwa.py`, bottom nav) is likewise unverified on a real iPhone or iPad |
+| **JMRI roster parsing** | Unit-tested on **synthetic** files, including the ZIP `.roster` export layout. Run `python roster_loader.py "user test data\JRMI Complete Roster as of July 26.roster"` against your real export and check the summary |
 | **WiThrottle message formats** (`PPA`, `PTA`, `PTL`) | Based on published protocol notes; **unverified** against a real LNWI/JMRI capture |
-| `0xED` (DCC immediate) packet byte count | Changed from 1.x to use REPS bits 4–6 per the LocoNet spec; verify against real `0xED` traffic |
+| `0xED` (DCC immediate) packet byte count | Uses REPS bits 4–6 per the LocoNet spec; verify against real `0xED` traffic |
 | Consist chain direction (`0xB9` slave → master) | Assumed from the LocoNet spec; verify with a real consist |
 | Transponding zone number vs. sensor number | Assumed equal (`link_zone_to_sensor`); switch off in Setup if your detectors number them differently |
+| Wi-Fi parsing | Assumes English-language Windows `netsh` output |
+| Key test against Google | Tested with a simulated network only; try it once with your real key |
+| Tray icon, startup entry, copy / download from Analysis on iPad | Windows-only or browser-only behavior; verify on your devices |
 
-### 2.0.8 changes
-
-* **Layer 2 defaults to Disabled.** Nothing is captured until you choose Simulator, Direct USB or JMRI TCP in Setup. When the Simulator is active the header badge turns orange ("SIMULATOR (not live)") and an amber banner says the traffic is scripted. Existing `sniffer_config.json` files keep whatever mode they saved.
-* **PC network panel (Setup -> Connection -> Layer 3):** shows Ethernet / Wi-Fi adapters with IPv4 address, gateway, link status and current SSID; **Scan** lists nearby Wi-Fi networks (LNWI SSIDs are called out); **Join selected network** (with password when needed); **Stop auto-connecting to current network** stops Windows jumping back to the home LAN when the LNWI drops. These change only this PC's Wi-Fi settings.
-* **Wi-Fi scan needs Windows Location access.** On Windows 11 24H2 and newer, Windows refuses to list nearby Wi-Fi networks (this app's Scan, and `netsh wlan show networks`) unless **Settings -> Privacy & security -> Location** has *Location services* **and** *Let desktop apps access your location* turned on. If a scan finds nothing, the app shows a "No Wi-Fi networks found" pop-up that explains the cause and, for this case, offers an **Open Location settings** button. The scan result is also written to `totaltraintool.log`.
-* **Tray app (Setup -> System):** run as a tray icon that supervises the web server. RED = Layer 2 not connected / server stopped, YELLOW = Layer 2 OK but Layer 3 or roster missing, GREEN = Layer 2 + Layer 3 + roster. Double-click opens the web interface; right-click: Start/Stop web server, Open configuration folder, Quit. Needs `pystray` and `Pillow` (in `requirements.txt`). Command-line flags: `--server` (headless web server), `--boot` (no browser pop-up), `--no-tray` (ignore the tray setting).
-* **Start with Windows** (off by default) adds a per-user startup entry.
-
-* **Stored-CSV limit** (Setup -> Logging, default 100 MB, 0 = no limit): every 5 minutes the app totals the `dcc_stream_*`, `dcc_alertlog_*` and `dcc_alerts_*` CSVs in the log folder. Over the limit, it raises a warning alert and a prompt offers to delete the oldest files needed to get back under it. Nothing is deleted without approval, and while a limit is set the old silent auto-trim is off.
-* **Housekeeping page** (SYSTEM group, Technician view): lists log and CSV files with type, size and date, shows usage against the limit, and lets you tick files to delete (with a confirmation). Files in use are protected, and only managed log file names can ever be deleted. Deletions are written to `totaltraintool.log`.
-* **LNWI connection indicator** (green / orange / red) at the top of the Layer 3 setup area, plus program-log entries for Wi-Fi scans, join attempts (never the password), auto-connect changes and LNWI/WiThrottle status changes.
-
-* **Submit Logs provider:** logs go to the developer through **Forminit** first (protected mode, up to 20 MB zip) and fall back to staticforms (4.3 MB limit) if Forminit fails. Keys are never in source: they come from the `TTT_FORMINIT_KEY` / `TTT_FORMINIT_FORM` / `TTT_STATICFORMS_KEY` environment variables or a git-ignored `_secrets.py` (see `_secrets.example.py`). The release workflow writes `_secrets.py` from the repository secrets `SECRET_FORMINIT_API`, `SECRET_FORMINIT_TTT_FORM` and `STATICFORMS_API_KEY`. Every attempt and its result is written to `totaltraintool.log`.
-
-### Behavior changes from 1.x
-* Connection errors (`USB Error: …`, `TCP Error: …`) now **stay visible** instead of being replaced by "Disconnected".
-* **Pause** is now **Freeze display** on the Stream page: capture and exports keep running (1.x discarded events while paused).
-* The old per-packet "slots ≥ 18" alert is replaced by the threshold alerts above.
-* The simulator is now a scripted ~90-second scenario that exercises every alert; with it you can demo the whole app without hardware.
-* The Stream filters (address text, hide idle) are now remembered in `sniffer_config.json`.
+### Behavior notes from earlier releases
+* Connection errors (`USB Error: …`, `TCP Error: …`) **stay visible** instead of being replaced by "Disconnected".
+* **Freeze display** on the Stream page only holds the view still; capture and exports keep running.
+* Slot usage is reported by threshold alerts, not a per-packet alert.
+* The simulator is a scripted ~90-second scenario that exercises every alert; with it you can demo the whole app without hardware.
+* The Stream filters (address text, hide idle) are remembered in `sniffer_config.json`.
 
 ---
 
 ## Connection Topologies & Available Data (USB vs. Wi-Fi)
 
-You do **not** need to connect your Windows PC via both DCS52 USB and LNWI Wi-Fi at the same time. **TotalTrainTool** adapts to whichever connection mode(s) you enable in the runtime **Setup** dialog:
+You do **not** need to connect your Windows PC via both DCS52 USB and LNWI Wi-Fi at the same time. **TotalTrainTool** adapts to whichever connection mode(s) you enable in the runtime **Setup** dialog.
 
-### Is LNWI Wi-Fi Needed When Connected via DCS52 USB?
-* **No.** When your Windows PC is connected to the DCS52's rear USB port (or to JMRI's `LocoNetOverTcp` server), the app already receives the complete **Layer 2 (LocoNet)** stream. Because the LNWI translates every mobile throttle command onto LocoNet, all mobile throttle speed, direction, function, and turnout actions are captured in full over Layer 2 without joining the LNWI Wi-Fi.
+### Is LNWI Wi-Fi needed when connected via DCS52 USB?
+* **No.** When your Windows PC is connected to the DCS52's rear USB port (or to JMRI's `LocoNetOverTcp` server), the app already receives the complete **Layer 2 (LocoNet)** stream. Because the LNWI translates every mobile throttle command onto LocoNet, all mobile throttle speed, direction, function and turnout actions are captured over Layer 2 without joining the LNWI Wi-Fi.
 * *(If JMRI is running on the same PC and occupying the DCS52 USB COM port, close JMRI for Direct USB mode or use JMRI `LocoNetOverTcp` mode to share the stream without a COM port conflict.)*
 
-### What Extra Data Is Available With Both USB and Wi-Fi Connected?
+### What extra data is available with both USB and Wi-Fi connected?
 Enabling the **Layer 3 Passive WiThrottle Monitor** alongside **Layer 2** adds:
-* **Socket & session metrics:** reachability, TCP connect latency, server software/protocol version, heartbeat interval.
+* **Socket and session metrics:** reachability, TCP connect latency, server software/protocol version, heartbeat interval.
 * **WiThrottle-level power state** and server protocol messages.
-* **Cross-layer diagnostics:** the L2↔L3 correlation above and LNWI capacity/rejection hints.
+* **Cross-layer diagnostics:** the Layer 2 ↔ Layer 3 correlation above and LNWI capacity/rejection hints.
 
-### Connection Topology Comparison
+### Connection topology comparison
 
 | Setup Scenario | DCS52 USB Needed? | LNWI Wi-Fi Needed? | Data & Telemetry Captured |
 | :--- | :--- | :--- | :--- |
-| **1. Direct DCS52 USB Only** *(Recommended starting mode)* | Yes (PC to DCS52 rear USB, JMRI closed) | No | Full Layer 2 traffic: slots, `SLOTMAX`/steal/dispatch, consists, turnouts, occupancy, transponding, and all mobile-throttle commands translated onto LocoNet |
+| **1. Direct DCS52 USB Only** *(recommended starting mode)* | Yes (PC to DCS52 rear USB, JMRI closed) | No | Full Layer 2 traffic: slots, `SLOTMAX`/steal/dispatch, consists, turnouts, occupancy, transponding, and all mobile-throttle commands translated onto LocoNet |
 | **2. JMRI `LocoNetOverTcp` Only** | No (JMRI holds the USB port) | No | Full Layer 2 relayed over TCP port `1234`, plus optional Layer 3 if WiThrottle points at JMRI |
 | **3. Direct USB + LNWI Wi-Fi** | Yes | Yes (PC joined to `Dtx1-LnServer_XXXX-7`) | Layer 2 **plus** Layer 3 telemetry and correlation |
 | **4. Offline Simulator** | No | No | Scripted synthetic traffic for demos and UI checks |
 
-### Operational Notes for LNWI Wi-Fi
-* **LNWI 4-Device Limit:** an LNWI supports up to **4 concurrent Wi-Fi devices**. Connecting your PC uses **1 of the 4**, leaving 3 for throttles. The app cannot observe how many others are connected — enter that number in Setup.
+### Operational notes for LNWI Wi-Fi
+* **LNWI 4-device limit:** an LNWI supports up to **4 concurrent Wi-Fi devices**. Connecting your PC uses **1 of the 4**, leaving 3 for throttles. The app cannot observe how many others are connected, so enter that number in Setup.
 * **Traffic visibility:** joining the LNWI Wi-Fi creates a point-to-point link to `192.168.7.1:12090`; it does not mirror other phones' traffic and does not route Internet traffic. With a single Wi-Fi adapter, uncheck *Connect automatically* on your home Wi-Fi profile during testing so Windows does not drop the LNWI SSID.
 
 ---
@@ -158,23 +181,31 @@ Enabling the **Layer 3 Passive WiThrottle Monitor** alongside **Layer 2** adds:
 
 | Path | Purpose |
 | :--- | :--- |
-| `app.py` | NiceGUI app shell: application state/capture logic, header, alert banner, navigation rail, timers, sound, log export |
-| `ui_pages/` | One module per page (`overview`, `locos`, `layout_view`, `alerts_page`, `network`, `stream`, `roster_page`), plus `setup_dialog.py` and shared `common.py` |
-| `diagnostics.py` | Alert log, alert rules (slots, steal, consist, occupancy, transponding, roster) and L2↔L3 correlation engine |
+| `app.py` | NiceGUI app shell: application state and capture logic, header, alert banner, navigation rail, timers, sound, log export |
+| `ui_pages/` | One module per page (`overview`, `locos`, `layout_view`, `alerts_page`, `network`, `stream`, `ai_analysis`, `roster_page`, `housekeeping_page`), plus the setup dialog and wizard, network panel, Submit Logs dialog and shared `common.py` |
+| `ai_client.py` | Google AI Studio key cleaning, live key test and model list (standard library only; read-only requests to Google) |
+| `ai_settings.py` | The optional AI key / model controls, shared by the Setup dialog and the first-run wizard |
+| `ai_report.py`, `docx_writer.py` | The Word analysis report: the content builder, and a standard-library-only .docx writer (no extra package) |
+| `localclient.py` | Tells whether a browser is on the PC itself (used to enable PC-only features such as Open folder and the key field) |
+| `ai_digest.py` | Offline AI helper: reads saved logs or the live buffer, builds the session digest and the privacy-scrubbed prompt (no AI library, no network) |
+| `diagnostics.py` | Alert log, alert rules (slots, steal, consist, occupancy, transponding, roster) and Layer 2 ↔ Layer 3 correlation engine |
 | `loconet_decoder.py` | LocoNet frame parser, 20-slot tracker, plus sensor / transponding / turnout / consist state and a signal queue |
-| `l3_parser.py` | Passive WiThrottle message interpreter (`PPA`, `PTA`, `PTL`) — **unverified** |
+| `l3_parser.py` | Passive WiThrottle message interpreter (`PPA`, `PTA`, `PTL`); unverified |
 | `roster_loader.py` | Read-only JMRI roster loader (folder / XML / `.roster` ZIP export / CSV / JSON / web JSON); `python roster_loader.py <path>` prints a quick summary |
-| `replay_capture.py` | Offline tool: replays a saved session CSV through the 2.x decoder and alert engine and prints a report |
+| `replay_capture.py` | Offline tool: replays a saved session CSV through the decoder and alert engine and prints a report |
 | `transports.py` | Layer 2 readers (USB COM, `LocoNetOverTcp`, scripted Simulator) and the passive WiThrottle monitor |
-| `config.py` | Loads/saves `sniffer_config.json` |
-| `stream_logger.py` | Continuous daily CSV logging of events and alerts, alert export, and log-folder disk cap |
+| `net_tools.py`, `setup_probe.py` | PC network adapter / Wi-Fi helpers and connection probes |
+| `tray_app.py`, `winstart.py` | System-tray supervisor and the Windows startup entry |
+| `config.py` | Loads and saves `sniffer_config.json` |
+| `stream_logger.py`, `housekeeping.py` | Continuous daily CSV logging, alert export, disk cap, and log-file listing / deletion |
+| `log_submitter.py` | Program log, and the sanitized Submit Logs bundle |
 | `pwa.py` | Home-screen manifest, generated icons, iOS meta tags, safe-area CSS, compact-layout switch, iOS audio unlock |
-| `version.py` | Release number (`2.0.0`) |
-| `tests/test_core.py`, `tests/test_pwa.py` | Unit tests (no NiceGUI needed) |
+| `version.py` | Release number (`3.0.0`) |
+| `tests/` | Unit tests (no NiceGUI needed) |
 | `archive/release_1.x_baseline/` | Copy of the tested 1.x source |
 | `simulated_traffic/` | LocoNet test data, generator and JMRI replay instructions |
-| `doc/` | Roadmap, layout guide, testing guide and architecture figure |
-| `requirements.txt` | `nicegui`, `pyserial` |
+| `doc/` | Roadmap, AI assistant plan, layout guide, testing guide and architecture figure |
+| `requirements.txt` | `nicegui`, `pyserial`, `pystray`, `pillow` |
 | `Run_TotalTrainTool.bat` | One-click Windows launcher (creates a venv, installs dependencies, starts `app.py`) |
 
 ### Running the tests
@@ -188,20 +219,21 @@ python replay_capture.py "path\to\dcc_session_XXXX.csv" --roster "path\to\roster
 
 ## Additional Software Required & Windows Installation Commands
 
-### 1. Operating System & Browser
+### 1. Operating system and browser
 * **Windows 10 or Windows 11 (64-bit)**
 * Any modern web browser (**Microsoft Edge**, **Google Chrome**, or **Firefox**)
-* An internet connection is required **only once** to install Python and its packages (not needed for the standalone `TotalTrainTool.exe` release). After setup the tool runs offline.
+* An internet connection is required **only once** to install Python and its packages (not needed for the standalone `TotalTrainTool.exe` release). After setup the tool runs offline; only the optional AI handoff, Submit Logs and roster web sync use the network.
 
-### 2. Install Python 3.10+ (When Running From Source)
+### 2. Install Python 3.10+ (when running from source)
 ```powershell
 winget install -e --id Python.Python.3.12
 ```
 or download the 64-bit installer from [python.org/downloads](https://www.python.org/downloads/) with **"Add python.exe to PATH"** checked.
 
-### 3. Install Python Supporting Libraries
+### 3. Install Python supporting libraries
 * `nicegui>=2.0.0` (local FastAPI/WebSocket web UI framework)
 * `pyserial>=3.5` (Windows USB COM port reader and port scanner)
+* `pystray` and `pillow` (tray icon)
 
 **Automatic:** double-click **`Run_TotalTrainTool.bat`** (creates `%LOCALAPPDATA%\TotalTrainTool\venv` and installs `requirements.txt`).
 
@@ -215,13 +247,13 @@ pip install -r requirements.txt
 python app.py
 ```
 
-### 4. DCS52 USB Serial Driver Check
+### 4. DCS52 USB serial driver check
 ```powershell
 Get-PnpDevice -Class Ports -Status OK | Format-Table FriendlyName, Status
 ```
 (or **Device Manager → Ports (COM & LPT)**).
 
-### 5. Optional: JMRI & Java (Only for `LocoNetOverTcp` Mode)
+### 5. Optional: JMRI and Java (only for `LocoNetOverTcp` mode)
 1. Open **JMRI** (Java 11 or 17).
 2. **LocoNet → Start LocoNetOverTcp Server** (default TCP port `1234`).
 3. In TotalTrainTool **Setup**, choose **JMRI LocoNetOverTcp (TCP Socket)** at `127.0.0.1:1234`.

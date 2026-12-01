@@ -1,12 +1,12 @@
 @echo off
 setlocal
-title TotalTrainTool - DCC Protocol Sniffer
+title TotalTrainTool - Passive DCC Monitor
 
 REM Switch to the directory where this .bat file is located
 cd /d "%~dp0"
 
 echo ============================================================
-echo   TotalTrainTool - Passive DCC Protocol Sniffer (Phase 1/2)
+echo   TotalTrainTool 3.x - Passive DCC Monitor and Diagnostics
 echo ============================================================
 echo.
 
@@ -62,8 +62,8 @@ if errorlevel 1 goto :venv_error
 :venv_ready
 set "VENV_PY=%VENV_DIR%\Scripts\python.exe"
 
-REM Install/verify dependencies if nicegui or serial is missing
-"%VENV_PY%" -c "import nicegui, serial" >nul 2>&1
+REM Install/verify dependencies if any required package is missing (includes the tray icon packages)
+"%VENV_PY%" -c "import nicegui, serial, pystray, PIL" >nul 2>&1
 if not errorlevel 1 (
     echo [2/3] Dependencies already installed.
     goto :run_app

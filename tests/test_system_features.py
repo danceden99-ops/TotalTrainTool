@@ -244,6 +244,65 @@ class HousekeepingTests(unittest.TestCase):
         self.assertEqual(len(res["failed"]), 2)
         self.assertTrue((self.dir / "notes.txt").exists())
 
+    def test_ai_prompt_and_report_copies_are_listed_deletable_and_not_counted(self):
+        for sub, name in (("ai_prompts", "ttt_ai_prompt_20240106_000000_ab12cd34.md"),
+                          ("ai_reports", "ttt_analysis_report_20240106_000000.docx")):
+            (self.dir / sub).mkdir()
+            (self.dir / sub / name).write_bytes(b"y" * 70)
+        (self.dir / "ai_reports" / "other.docx").write_bytes(b"z")
+        rows = self.hk.list_files(self.dir)
+        by = {r["name"]: r for r in rows}
+        self.assertEqual(by["ai_prompts/ttt_ai_prompt_20240106_000000_ab12cd34.md"]["kind"], "Gemini prompt copy")
+        self.assertEqual(by["ai_reports/ttt_analysis_report_20240106_000000.docx"]["kind"], "Analysis report")
+        self.assertNotIn("ai_reports/other.docx", by)
+        self.assertEqual(self.hk.csv_usage(rows), 400 + 300 + 200 + 500)          # copies never count
+        res = self.hk.delete_files(self.dir, ["ai_prompts/ttt_ai_prompt_20240106_000000_ab12cd34.md",
+                                              "ai_reports/other.docx", "ai_reports/../notes.txt"])
+        self.assertEqual(len(res["deleted"]), 1)
+        self.assertEqual(len(res["failed"]), 2)
+        self.assertTrue((self.dir / "notes.txt").exists())
+
+    def test_location_text_shows_full_paths(self):
+        txt = self.hk.location_text(self.dir)
+        self.assertIn(str(self.dir.resolve()), txt)
+        self.assertIn(str(self.dir.resolve() / "ai_prompts"), txt)
+        self.assertIn("not created yet", txt)
+        (self.dir / "ai_reports").mkdir()
+        self.assertEqual(self.hk.location_text(self.dir).count("not created yet"), 1)
+
+    def test_open_folder_creates_missing_folder_and_launches(self):
+        seen = []
+        orig = self.hk._launch
+        self.hk._launch = seen.append
+        try:
+            target = self.dir / "ai_reports"
+            self.assertEqual(self.hk.open_folder(target), "")
+        finally:
+            self.hk._launch = orig
+        self.assertTrue(target.is_dir())
+        self.assertEqual(seen, [target.resolve()])
+
+    def test_open_folder_reports_errors(self):
+        def boom(_p):
+            raise OSError("no file manager")
+        orig = self.hk._launch
+        self.hk._launch = boom
+        try:
+            self.assertIn("no file manager", self.hk.open_folder(self.dir))
+        finally:
+            self.hk._launch = orig
+
+    def test_local_host_detection(self):
+        import localclient as ai_settings
+        ai_settings._own["addrs"] = {"192.168.1.50"}
+        try:
+            for h in ("127.0.0.1", "::1", "localhost", "::ffff:127.0.0.1", "192.168.1.50"):
+                self.assertTrue(ai_settings.is_local_host(h), h)
+            for h in ("192.168.1.77", "10.0.0.5", "", None):
+                self.assertFalse(ai_settings.is_local_host(h), h)
+        finally:
+            ai_settings._own["addrs"] = None
+
     def test_in_use_file_not_deleted(self):
         p = self.dir / "dcc_stream_20240104.csv"
         res = self.hk.delete_files(self.dir, [p.name], protect=[p])

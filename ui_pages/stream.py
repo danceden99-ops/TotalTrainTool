@@ -15,6 +15,11 @@ def build(app, shell):
         app.cfg.hide_idle_traffic = bool(hide_idle.value)
         save_config(app.cfg)
 
+    def analyze_here() -> None:
+        f = (addr_filter.value or "").strip()
+        shell.ai_question = f"Focus on {f}: what happened with it, and does anything look wrong?" if f else ""
+        shell.navigate("ai")
+
     with ui.column().classes("w-full gap-2"):
         with ui.row().classes("w-full items-center justify-between mb-1 gap-3"):
             with ui.row().classes("items-center gap-3"):
@@ -26,6 +31,7 @@ def build(app, shell):
                 cont_sw = ui.switch("Continuous log to file", value=app.cfg.continuous_logging,
                                     on_change=lambda e: app.set_continuous_logging(bool(e.value)))
             with ui.row().classes("gap-2"):
+                ui.button("Send to Analysis", icon="analytics", on_click=analyze_here).props("dense outline")
                 ui.button("Clear", icon="delete_sweep", on_click=app.clear_events).props("dense flat")
                 ui.button("Export CSV", icon="download", on_click=lambda: app.export_logs("csv")).props("dense outline")
                 ui.button("Export JSON", icon="code", on_click=lambda: app.export_logs("json")).props("dense outline")

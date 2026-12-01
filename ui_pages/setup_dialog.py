@@ -1,6 +1,7 @@
 """Setup dialog, split into Connection / Alerts & Sound / Roster / Logging sections."""
 from nicegui import ui
 
+import ai_settings
 import winstart
 from config import APP_DIR, save_config
 from roster_loader import Roster, autodetect_roster_paths
@@ -17,6 +18,7 @@ def _num(widget, default, cast=float):
 
 def build(app, on_run_wizard=None):
     cfg = app.cfg
+    is_local = ai_settings.is_local_client()
     with ui.dialog() as dialog, ui.card().classes("w-[640px] max-w-full"):
         ui.label("Setup").classes("text-lg font-bold")
         ui.label("Strictly PASSIVE / READ-ONLY: nothing is ever transmitted to the layout.") \
@@ -27,6 +29,7 @@ def build(app, on_run_wizard=None):
             t_alert = ui.tab("Alerts & Sound")
             t_roster = ui.tab("Roster")
             t_log = ui.tab("Logging")
+            t_ai = ui.tab("AI Assistant")
             t_sys = ui.tab("System")
 
         with ui.tab_panels(tabs, value=t_conn).classes("w-full"):
@@ -185,6 +188,10 @@ def build(app, on_run_wizard=None):
                          "is deleted automatically.").classes("text-xs text-slate-400")
                 max_alerts = ui.number("Alert history size", value=cfg.max_alerts, min=50, format="%.0f").classes("w-44")
 
+            # ------------------------------------------------------------ AI assistant (optional key)
+            with ui.tab_panel(t_ai).classes("gap-2"):
+                ai = ai_settings.build(cfg, is_local)
+
             # ------------------------------------------------------------ system (Windows integration)
             with ui.tab_panel(t_sys).classes("gap-2"):
                 try:
@@ -207,7 +214,11 @@ def build(app, on_run_wizard=None):
                 ui.label("Off by default. Adds / removes a per-user startup entry; no administrator rights needed.") \
                     .classes("text-xs text-slate-400")
 
-        def save_and_close() -> None:
+        async def save_and_close() -> None:
+            err = ai.validate()
+            if err:
+                ui.notify("The AI key was not saved: " + err, type="warning")
+                return
             cfg.l2_mode = mode_select.value
             cfg.com_port = com_select.value
             cfg.baud_rate = _num(baud_input, cfg.baud_rate, int)
@@ -248,6 +259,8 @@ def build(app, on_run_wizard=None):
             cfg.max_csv_storage_mb = max(0.0, _num(max_csv, cfg.max_csv_storage_mb))
             cfg.max_alerts = max(50, _num(max_alerts, cfg.max_alerts, int))
 
+            new_key = ai.apply()
+
             cfg.run_as_tray = bool(tray_sw.value)
             cfg.run_at_boot = bool(boot_sw.value)
             if not winstart.set_boot(cfg.run_at_boot) and cfg.run_at_boot:
@@ -261,6 +274,7 @@ def build(app, on_run_wizard=None):
             app.reload_roster()
             app.check_csv_limit(force=True)
             app.start_capture()
+            await ai.finish(new_key)
 
         with ui.row().classes("w-full justify-between items-center mt-3"):
             if on_run_wizard:

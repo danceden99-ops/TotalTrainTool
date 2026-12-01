@@ -47,7 +47,7 @@ class AppConfig:
     ui_mode: str = "technician"         # "operator" hides DIAGNOSE / FLEET navigation groups
     alert_strip_lines: int = 3          # Overview "Recent Alerts" strip height (1-4 lines)
 
-    # --- Release 2.x: alerts (Section 2.2) ---
+    # --- Release 2.x: alerts ---
     max_alerts: int = 500               # Alert history cap
     alert_collapse_s: float = 60.0      # Repeats of the same alert within this window are merged (x count)
     slot_warn_threshold: int = 16       # Warning at >= N of 20 slots in use
@@ -57,7 +57,7 @@ class AppConfig:
     alert_sound_enabled: bool = False   # Default for browser beep (each browser also has a mute toggle)
     alert_sound_min_severity: str = "warning"  # "info", "warning", or "critical"
 
-    # --- Release 2.x: occupancy & transponding (Section 2.3) ---
+    # --- Release 2.x: occupancy & transponding ---
     link_zone_to_sensor: bool = True    # Treat transponding zone N and occupancy sensor N as the same section
     uncommanded_occ_alert: bool = True  # Alert when a block goes occupied with no recent commanded motion
     uncommanded_window_s: float = 15.0  # "Recent" motion window
@@ -66,12 +66,18 @@ class AppConfig:
     transponding_loss_s: float = 20.0   # Moving loco unseen in any zone this long after leaving one
     transponding_clear_wait_s: float = 5.0  # Zone cleared but no loco exit report within this time
 
-    # --- Release 2.x: L2<->L3 state correlation (Section 2.1, passive only) ---
+    # --- Release 2.x: L2<->L3 state correlation ---
     sync_timeout_s: float = 3.0         # Counterpart message expected on the other layer within this time
 
-    # --- Release 2.x: JMRI roster (Section 6) ---
+    # --- Release 2.x: JMRI roster ---
     jmri_roster_path: str = ""          # Folder, roster.xml, or exported .csv/.xml (see Setup > Roster)
-    jmri_json_url: str = "http://127.0.0.1:12080/json/roster"  # Optional read-only roster sync (Option B)
+    jmri_json_url: str = "http://127.0.0.1:12080/json/roster"  # Optional read-only roster sync
+
+    # --- Release 3.x: AI-assisted analysis ---
+    ai_include_roster: bool = True      # Put JMRI roster names / function labels into the digest and prompt
+    ai_max_rows: int = 150              # Most event rows included in a generated prompt (20-400)
+    gemini_api_key: str = ""            # Optional free Google AI Studio key (stored only here; redacted in Submit Logs)
+    gemini_model: str = ""              # Chosen from the live model list for the key; never hard-coded
 
 
 def load_config() -> AppConfig:

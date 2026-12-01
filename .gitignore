@@ -42,6 +42,13 @@ doc/n_scale_layout_iphone_svg_json_guide_v2.docx
 doc/n_scale_layout_iphone_svg_json_guide_v2.pdf
 doc/forminit setup.txt
 doc/TotalTrainTool_v3_seed_summary.md
+doc/TotalTrainTool_v3.1_seed_summary.md
+doc/staticforms.dev setup.txt
+doc/google ai studio.txt
+doc/Getting your own Google AI API.pdf
+doc/TotalTrainTool_AI_Assistant_Design_Plan_Version_3*
+doc/.~lock.*
+.~lock.*#
 
 # Private keys
 _secrets.py

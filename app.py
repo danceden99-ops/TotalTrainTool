@@ -1,4 +1,4 @@
-"""TotalTrainTool 2.x - passive DCC / LocoNet operating-board monitor (NiceGUI)."""
+"""TotalTrainTool 3.x - passive DCC / LocoNet operating-board monitor (NiceGUI)."""
 import asyncio
 import csv
 import json
@@ -33,6 +33,7 @@ import pwa
 
 from config import APP_DIR, CONFIG_FILE, AppConfig, load_config, save_config
 import housekeeping
+import ai_client
 from diagnostics import DiagnosticsEngine
 from loconet_decoder import LocoNetDecoder, PacketEvent
 from log_submitter import init_program_logger, log_program_event
@@ -45,6 +46,7 @@ from transports import (
     WiThrottlePassiveMonitor,
 )
 from ui_pages import (
+    ai_analysis,
     alerts_page,
     housekeeping_page,
     layout_view,
@@ -98,6 +100,25 @@ class SnifferApp:
         init_program_logger(self._log_dir())
         log_program_event("PROGRAM START", self.cfg, self.l2_status, self.l3_metrics)
         self.reload_roster()
+
+    # ------------------------------------------------------------------ AI model check
+    async def check_ai_model(self) -> None:
+        """At start-up, if a Gemini key and model are saved, raise a warning when Google no longer offers the model.
+        Silent when there is no key or no internet."""
+        key, model = (self.cfg.gemini_api_key or "").strip(), (self.cfg.gemini_model or "").strip()
+        if not key or not model:
+            return
+        await asyncio.sleep(8)                           # let capture start first
+        res = await asyncio.to_thread(ai_client.test_key, key)
+        if not res.ok:
+            log.info("AI model check skipped: %s", res.status)
+            return
+        warn = ai_client.check_saved_model(model, res.models)
+        if not warn:
+            log.info("AI model check: saved model %s is still offered (%d models listed)", model, len(res.models))
+        if warn:
+            log.warning("AI %s", warn)
+            self.engine.log.add("warning", "ai", "ai:model", warn)
 
     # ------------------------------------------------------------------ roster
     def reload_roster(self) -> None:
@@ -347,6 +368,7 @@ class SnifferApp:
             path.write_text(payload, encoding="utf-8")
         if notify:
             ui.notify(f"Saved {len(events_to_write)} events to {path}", type="positive")
+        return path
 
     def export_alerts(self, notify: bool = True) -> Path:
         out_dir = self._log_dir()
@@ -388,6 +410,7 @@ def api_status():
 @app.on_startup
 async def _startup() -> None:
     app_state.start_background()
+    asyncio.create_task(app_state.check_ai_model())
 
 
 @app.on_shutdown
@@ -395,16 +418,20 @@ def _shutdown() -> None:
     app_state.stream_logger.close()
 
 
+ai_analysis.register_routes(app_state)
+
 NAV = [
     ("OPERATE", False, [("overview", "Overview", "dashboard"), ("locos", "Locos", "train"),
                         ("layout", "Layout", "grid_view"), ("alerts", "Alerts", "notifications")]),
-    ("DIAGNOSE", True, [("network", "WiThrottle", "wifi"), ("stream", "Stream", "list_alt")]),
+    ("DIAGNOSE", True, [("network", "WiThrottle", "wifi"), ("stream", "Stream", "list_alt"),
+                           ("ai", "Analysis", "analytics")]),
     ("FLEET", True, [("roster", "Roster", "badge")]),
     ("SYSTEM", True, [("housekeeping", "Housekeeping", "cleaning_services")]),
 ]
 BUILDERS = {
     "overview": overview, "locos": locos, "layout": layout_view, "alerts": alerts_page,
-    "network": network, "stream": stream, "roster": roster_page, "housekeeping": housekeeping_page,
+    "network": network, "stream": stream, "ai": ai_analysis, "roster": roster_page,
+    "housekeeping": housekeeping_page,
 }
 
 
@@ -522,7 +549,7 @@ def main_page() -> None:
                 refreshers[key] = module.build(st, shell)
 
     def navigate(page: str) -> None:
-        if st.cfg.ui_mode == "operator" and page in ("network", "stream", "roster", "housekeeping"):
+        if st.cfg.ui_mode == "operator" and page in ("network", "stream", "ai", "roster", "housekeeping"):
             page = "overview"
         shell.page = page
         panels.set_value(page)
@@ -538,7 +565,7 @@ def main_page() -> None:
             for w in widgets:
                 w.set_visibility(technician or not tech_only)
         more_btn.set_visibility(technician)
-        if not technician and shell.page in ("network", "stream", "roster", "housekeeping"):
+        if not technician and shell.page in ("network", "stream", "ai", "roster", "housekeeping"):
             navigate("overview")
 
     def set_mode(technician: bool) -> None:

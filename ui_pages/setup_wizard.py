@@ -1,19 +1,26 @@
-"""First-Run Setup Wizard: probes Layer 2, Layer 3, Roster, and configures Logging defaults."""
+"""First-Run Setup Wizard: probes Layer 2, Layer 3 and the Roster, then offers the optional AI key, Windows tray and
+startup choices and the logging defaults."""
 import asyncio
+import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
 from nicegui import ui
 
+import ai_settings
+import winstart
 from config import APP_DIR, save_config
 from setup_probe import add_firewall_rule, connect_wifi_ssid, probe_all
 from ui_pages.common import build_roster_browser_dialog
+
+log = logging.getLogger("totaltraintool")
 
 
 def build(app_state):
     cfg = app_state.cfg
     probe_data: Dict[str, Any] = {}
+    is_local = ai_settings.is_local_client()
 
     open_roster_browser = build_roster_browser_dialog(lambda p: setattr(roster_path_in, "value", p))
 
@@ -28,7 +35,8 @@ def build(app_state):
             ui.badge("PASSIVE / READ-ONLY", color="green").classes("font-mono text-xs")
         ui.label(
             "No sniffer_config.json was found. This wizard probes your PC for LocoNet, WiThrottle/LNWI, "
-            "and JMRI Roster sources, and sets up passive logging."
+            "and JMRI Roster sources, then lets you choose optional AI, Windows tray and startup settings and sets up "
+            "passive logging."
         ).classes("text-xs text-slate-400 mb-2")
 
         probe_status_lbl = ui.label("Probing hardware and local services...").classes("text-xs text-amber-300")
@@ -203,7 +211,42 @@ def build(app_state):
                     ui.button("Skip Step", on_click=lambda: (setattr(roster_choice, "value", "skip"), stepper.next())).props("flat")
                     ui.button("Next", on_click=stepper.next, color="primary")
 
-            # ========================================================== STEP 4: Logging
+            # ========================================================== STEP 4: AI assistant (optional)
+            with ui.step("AI Assistant (Optional)"):
+                ai = ai_settings.build(cfg, is_local)
+                with ui.stepper_navigation():
+                    ui.button("Back", on_click=stepper.previous).props("flat")
+                    ui.button("Skip Step", on_click=lambda: (ai.reset(), stepper.next())).props("flat")
+                    ui.button("Next", on_click=stepper.next, color="primary")
+
+            # ========================================================== STEP 5: Windows integration (optional)
+            with ui.step("Windows Tray & Startup (Optional)"):
+                try:
+                    import pystray  # noqa: F401
+                    from PIL import Image  # noqa: F401
+                    tray_ok = True
+                except Exception:
+                    tray_ok = False
+                ui.label("Both are off by default. You can change them later in Setup > System.") \
+                    .classes("text-xs text-slate-300 mb-1")
+                tray_sw = ui.switch("Run as a Windows tray app (takes effect the next time TotalTrainTool starts)",
+                                    value=cfg.run_as_tray)
+                ui.label("The tray icon runs the web server in the background and shows status: RED = Layer 2 not "
+                         "connected, YELLOW = Layer 2 OK but Layer 3 or roster missing, GREEN = all good. Double-click "
+                         "opens the web interface; right-click for Start/Stop server, Open configuration folder and "
+                         "Quit.").classes("text-xs text-slate-400")
+                if not tray_ok:
+                    ui.label("Tray mode needs the 'pystray' and 'Pillow' packages. Until they are installed the app "
+                             "starts normally.").classes("text-xs text-amber-400")
+                boot_sw = ui.switch("Start TotalTrainTool when I sign in to Windows", value=winstart.is_boot_enabled())
+                ui.label("Adds a per-user startup entry; no administrator rights needed.").classes("text-xs text-slate-400")
+                with ui.stepper_navigation():
+                    ui.button("Back", on_click=stepper.previous).props("flat")
+                    ui.button("Skip Step", on_click=lambda: (setattr(tray_sw, "value", False),
+                                                             setattr(boot_sw, "value", False), stepper.next())).props("flat")
+                    ui.button("Next", on_click=stepper.next, color="primary")
+
+            # ========================================================== STEP 6: Logging
             with ui.step("Logging & Finish"):
                 ui.label(
                     "Configure automatic passive logging. By default, logging is ON and continuous CSV saving "
@@ -417,6 +460,11 @@ def build(app_state):
             _apply_probe_results(res)
 
         async def finish_wizard() -> None:
+            err = ai.validate()
+            if err:
+                ui.notify("The AI key was not saved: " + err + " Go back to the AI step to fix it or skip it.",
+                          type="warning", timeout=8000)
+                return
             finish_btn.disable()
             try:
                 cfg.l2_mode = l2_mode.value
@@ -446,7 +494,18 @@ def build(app_state):
                 cfg.max_log_messages = max(100, int(max_msgs_in.value or 2000))
                 cfg.log_dir = (log_dir_in.value or "").strip() or str(APP_DIR / "logs")
 
+                new_key = ai.apply()
+                cfg.run_as_tray = bool(tray_sw.value)
+                cfg.run_at_boot = bool(boot_sw.value)
+                if not winstart.set_boot(cfg.run_at_boot) and cfg.run_at_boot:
+                    ui.notify("Could not change the Windows startup entry.", type="warning")
+
                 save_config(cfg)
+                log.info("WIZARD finished: l2=%s, l3=%s, roster=%s, tray=%s, start_with_windows=%s, continuous_log=%s, "
+                         "ai_key=%s, ai_model=%s", cfg.l2_mode, "on" if cfg.l3_enabled else "off", roster_choice.value,
+                         "on" if cfg.run_as_tray else "off", "on" if cfg.run_at_boot else "off",
+                         "on" if cfg.continuous_logging else "off", "set" if cfg.gemini_api_key else "none",
+                         cfg.gemini_model or "-")
                 app_state.set_continuous_logging(cfg.continuous_logging)
 
                 if roster_choice.value == "web":
@@ -457,6 +516,12 @@ def build(app_state):
                 dialog.close()
                 app_state.start_capture()
                 ui.notify("Setup saved to sniffer_config.json", type="positive")
+                if cfg.run_as_tray:
+                    ui.notify("Tray mode starts the next time you launch TotalTrainTool.", type="info")
+                await ai.finish(new_key)
+                # The Setup dialog was built when the page loaded, before these choices were saved. Reload so it
+                # shows them; otherwise its next Save would silently put the old values back.
+                ui.navigate.reload()
             finally:
                 finish_btn.enable()
 

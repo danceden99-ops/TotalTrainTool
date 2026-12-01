@@ -1,0 +1,78 @@
+"""Tests for the Word report (ai_report.py, docx_writer.py): valid file, content, privacy scrub."""
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from xml.dom import minidom
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import ai_digest as ad
+import ai_report as rep
+from docx_writer import Doc
+from test_ai_digest import FakeRoster, ev
+
+EVENTS = ([ev("17:41:40.748", "POWER", "-", "Track Power ON (OPC_GPON)"),
+           ev("17:41:48.810", "TRANSPOND", "4014", "Transponding: Loco 4014 EXITED Zone 3"),
+           ev("17:41:50.300", "SPEED", "4014", "Slot 4: Speed -> Step 40")] * 1
+          + [ev(f"17:41:{51 + i}.300", "SPEED", "4014", "Slot 4: Speed -> Step 40") for i in range(8)]
+          + [ev("17:42:14.493", "SLOT", "4014", "Slot 4 NULL move on In-Use slot (STEAL / re-acquire)"),
+             ev("17:42:15.000", "WITHROTTLE", "-", "Connected to 192.168.7.1:12090 from C:\\Users\\bob\\x.csv", True)])
+ALERTS = [{"stamp": "2026-12-01 17:42:14", "last": "2026-12-01 17:42:14", "severity": "warning", "category": "steal",
+           "message": "Loco 4014 steal <&>", "ref": "loco:4014", "count": 1, "new": True}]
+
+
+def read_xml(path, part):
+    with zipfile.ZipFile(path) as z:
+        return z.read(part).decode("utf-8")
+
+
+class ReportTests(unittest.TestCase):
+    def build(self, evs=EVENTS, als=ALERTS, roster=None, include=True):
+        d = ad.build_digest(evs, als, roster, "dcc_session_20261201_174214.csv", include)
+        tmp = tempfile.mkdtemp()
+        return rep.write_report(Path(tmp) / "r.docx", d, evs, als, roster, include, "3.0.0")
+
+    def test_package_parts_are_well_formed_xml(self):
+        p = self.build()
+        with zipfile.ZipFile(p) as z:
+            self.assertIsNone(z.testzip())
+            for name in z.namelist():
+                minidom.parseString(z.read(name))
+
+    def test_header_summary_and_samples(self):
+        xml = read_xml(self.build(), "word/document.xml")
+        for text in ("About this data", "2026-12-01", "Summary of findings", "Alerts", "NULL move", "x9"):
+            self.assertIn(text, xml)
+        self.assertIn("&lt;&amp;&gt;", xml)                       # special characters are escaped
+
+    def test_private_details_removed(self):
+        xml = read_xml(self.build(), "word/document.xml")
+        for bad in ("192.168.7.1", "C:\\Users", "bob"):
+            self.assertNotIn(bad, xml)
+
+    def test_roster_names_follow_switch(self):
+        self.assertIn("UP 4014", read_xml(self.build(roster=FakeRoster(), include=True), "word/document.xml"))
+        self.assertNotIn("UP 4014", read_xml(self.build(roster=FakeRoster(), include=False), "word/document.xml"))
+
+    def test_empty_data_still_makes_a_file(self):
+        xml = read_xml(self.build([], []), "word/document.xml")
+        self.assertIn("No packet events", xml)
+
+    def test_sample_is_not_the_whole_log(self):
+        many = [ev(f"10:{i // 60:02d}:{i % 60:02d}.000", "SPEED", str(1000 + i), f"Slot: Speed -> Step {i % 100}")
+                for i in range(600)]
+        als = [{"stamp": "2026-12-01 10:05:00", "last": "2026-12-01 10:05:00", "severity": "warning", "category": "x",
+                "message": "m", "ref": "", "count": 1, "new": True}]
+        xml = read_xml(self.build(many, als), "word/document.xml")
+        self.assertLess(xml.count("<w:tr>") + xml.count("<w:tr "), 200)
+
+    def test_bold_markup(self):
+        d = Doc("t")
+        d.para("a **b** c")
+        self.assertEqual(d.body[0].count("<w:b/>"), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

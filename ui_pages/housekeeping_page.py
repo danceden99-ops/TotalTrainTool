@@ -1,20 +1,45 @@
 """Housekeeping page: log/CSV files with sizes, usage against the user's limit, select and delete."""
+from pathlib import Path
+
 from nicegui import ui
 
+import ai_settings
 import housekeeping as hk
 
 
 def build(app, shell):
     state = {"rows": [], "scanned": 0.0, "sig": None}
+    is_local = ai_settings.is_local_client()
+
+    def open_here(sub: str = "") -> None:
+        if not ai_settings.is_local_client():
+            ui.notify("Open folder only works on the PC running TotalTrainTool. Copy the path shown above and open it "
+                      "in File Explorer on that PC.", type="warning")
+            return
+        base = Path(app._log_dir()).resolve()
+        err = hk.open_folder(base / sub if sub else base)
+        ui.notify(f"Opened {base / sub if sub else base}" if not err else f"Could not open the folder: {err}",
+                  type="positive" if not err else "negative")
 
     with ui.column().classes("w-full gap-3"):
         ui.label("Housekeeping").classes("text-base font-semibold")
         with ui.card().classes("w-full bg-slate-900"):
-            folder_lbl = ui.label("").classes("text-xs text-slate-400 break-all")
+            folder_lbl = ui.label("").classes("text-xs text-slate-400 break-all whitespace-pre-wrap select-all")
+            with ui.row().classes("gap-2 items-center flex-wrap"):
+                for text, sub in (("Open log folder", ""), ("Open prompt copies", "ai_prompts"),
+                                  ("Open reports", "ai_reports")):
+                    b = ui.button(text, icon="folder_open", on_click=lambda s=sub: open_here(s)).props("dense outline")
+                    if not is_local:
+                        b.props("disable")
+            if not is_local:
+                ui.label("You are viewing from another device, so the Open folder buttons are turned off: they open File "
+                         "Explorer on the PC that runs TotalTrainTool, not on this device. Copy a path above and open "
+                         "it on that PC, or use the Analysis page's downloads.").classes("text-xs text-amber-400")
             usage_lbl = ui.label("").classes("text-sm")
             bar = ui.linear_progress(value=0, show_value=False).props("size=10px")
             ui.label("Counts dcc_stream, dcc_alertlog and dcc_alerts CSV files. Change the limit in Setup > Logging. "
-                     "Nothing is deleted without your approval.").classes("text-xs text-slate-500")
+                     "Also lists saved Gemini prompt copies and analysis reports (ai_prompts, ai_reports), which do not count "
+                     "toward the limit. Nothing is deleted without your approval.").classes("text-xs text-slate-500")
 
         table = ui.table(
             columns=[
@@ -41,7 +66,7 @@ def build(app, shell):
                               for r in rows]
                 table.selected = [r for r in table.rows if r["name"] in keep and not r["in_use"]]
                 table.update()
-            folder_lbl.set_text(f"Folder: {folder}")
+            folder_lbl.set_text(hk.location_text(folder))
             used = hk.csv_usage(rows)
             limit_mb = float(app.cfg.max_csv_storage_mb or 0)
             if limit_mb > 0:
