@@ -1,4 +1,4 @@
-"""Tests for 2.0.5 features: disabled-by-default L2, API key loading, network parsing, tray status, boot command."""
+"""Tests for 2.0.8 features: disabled-by-default L2, API key loading, network parsing, tray status, boot command."""
 import json
 import os
 import sys
@@ -256,3 +256,71 @@ class HousekeepingTests(unittest.TestCase):
         sl.auto_trim_fn = lambda: False
         sl._after_open()
         self.assertEqual(len(list(self.dir.glob("dcc_*"))), 5)
+
+
+class ForminitTests(unittest.TestCase):
+    class _Resp:
+        def __init__(self, status=200, body='{"success":true,"submission":{"hashId":"abc123"}}'):
+            self.status, self._b = status, body.encode()
+
+        def read(self):
+            return self._b
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def test_request_shape_header_and_fields(self):
+        import log_submitter as ls
+        cap = {}
+
+        def fake(req, timeout=0):
+            cap["req"] = req
+            return self._Resp()
+        with mock.patch.object(ls.urllib.request, "urlopen", side_effect=fake):
+            ok, msg = ls.submit_logs_to_forminit("Dave", "d@example.com", "hi", b"ZIPDATA", "logs.zip",
+                                                 ["a.csv"], ["n"], form_id="FORM1", api_key="sk_test")
+        self.assertTrue(ok)
+        self.assertIn("abc123", msg)
+        req = cap["req"]
+        self.assertEqual(req.full_url, "https://forminit.com/f/FORM1")
+        self.assertEqual(req.get_header("X-api-key"), "sk_test")
+        body = req.data
+        for needle in (b"fi-sender-fullName", b"fi-sender-email", b"fi-text-message", b'name="fi-file-logs"; filename="logs.zip"', b"ZIPDATA"):
+            self.assertIn(needle, body)
+
+    def test_invalid_email_is_omitted(self):
+        import log_submitter as ls
+        cap = {}
+        with mock.patch.object(ls.urllib.request, "urlopen", side_effect=lambda r, timeout=0: cap.setdefault("r", r) and self._Resp()):
+            ls.submit_logs_to_forminit("D", "not-an-email", "", b"z", "l.zip", form_id="F", api_key="k")
+        self.assertNotIn(b"fi-sender-email", cap["r"].data)
+
+    def test_not_configured(self):
+        import log_submitter as ls
+        ok, msg = ls.submit_logs_to_forminit("D", "", "", b"z", "l.zip", form_id="", api_key="")
+        self.assertFalse(ok)
+
+    def test_fallback_to_staticforms_when_forminit_fails(self):
+        import log_submitter as ls
+        with mock.patch.object(ls, "FORMINIT_API_KEY", "k"), mock.patch.object(ls, "FORMINIT_FORM_ID", "f"), \
+                mock.patch.object(ls, "STATICFORMS_API_KEY", "sf"), \
+                mock.patch.object(ls, "submit_logs_to_forminit", return_value=(False, "Forminit HTTP 401")), \
+                mock.patch.object(ls, "submit_logs_to_staticforms", return_value=(True, "ok")) as sf:
+            ok, msg = ls.submit_logs("D", "", "", b"z", "l.zip")
+        self.assertTrue(ok)
+        self.assertIn("backup", msg)
+        sf.assert_called_once()
+
+    def test_large_zip_not_sent_to_backup(self):
+        import log_submitter as ls
+        big = b"x" * (ls.MAX_ZIP_BYTES + 1)
+        with mock.patch.object(ls, "FORMINIT_API_KEY", "k"), mock.patch.object(ls, "FORMINIT_FORM_ID", "f"), \
+                mock.patch.object(ls, "STATICFORMS_API_KEY", "sf"), \
+                mock.patch.object(ls, "submit_logs_to_forminit", return_value=(False, "down")), \
+                mock.patch.object(ls, "submit_logs_to_staticforms") as sf:
+            ok, msg = ls.submit_logs("D", "", "", big, "l.zip")
+        self.assertFalse(ok)
+        sf.assert_not_called()

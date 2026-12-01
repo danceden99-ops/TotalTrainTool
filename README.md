@@ -102,7 +102,7 @@ Open `http://<pc-ip>:8080` in **Safari**, tap **Share → Add to Home Screen**. 
 | Consist chain direction (`0xB9` slave → master) | Assumed from the LocoNet spec; verify with a real consist |
 | Transponding zone number vs. sensor number | Assumed equal (`link_zone_to_sensor`); switch off in Setup if your detectors number them differently |
 
-### 2.0.5 changes
+### 2.0.8 changes
 
 * **Layer 2 defaults to Disabled.** Nothing is captured until you choose Simulator, Direct USB or JMRI TCP in Setup. When the Simulator is active the header badge turns orange ("SIMULATOR (not live)") and an amber banner says the traffic is scripted. Existing `sniffer_config.json` files keep whatever mode they saved.
 * **PC network panel (Setup -> Connection -> Layer 3):** shows Ethernet / Wi-Fi adapters with IPv4 address, gateway, link status and current SSID; **Scan** lists nearby Wi-Fi networks (LNWI SSIDs are called out); **Join selected network** (with password when needed); **Stop auto-connecting to current network** stops Windows jumping back to the home LAN when the LNWI drops. These change only this PC's Wi-Fi settings.
@@ -113,6 +113,8 @@ Open `http://<pc-ip>:8080` in **Safari**, tap **Share → Add to Home Screen**. 
 * **Stored-CSV limit** (Setup -> Logging, default 100 MB, 0 = no limit): every 5 minutes the app totals the `dcc_stream_*`, `dcc_alertlog_*` and `dcc_alerts_*` CSVs in the log folder. Over the limit, it raises a warning alert and a prompt offers to delete the oldest files needed to get back under it. Nothing is deleted without approval, and while a limit is set the old silent auto-trim is off.
 * **Housekeeping page** (SYSTEM group, Technician view): lists log and CSV files with type, size and date, shows usage against the limit, and lets you tick files to delete (with a confirmation). Files in use are protected, and only managed log file names can ever be deleted. Deletions are written to `totaltraintool.log`.
 * **LNWI connection indicator** (green / orange / red) at the top of the Layer 3 setup area, plus program-log entries for Wi-Fi scans, join attempts (never the password), auto-connect changes and LNWI/WiThrottle status changes.
+
+* **Submit Logs provider:** logs go to the developer through **Forminit** first (protected mode, up to 20 MB zip) and fall back to staticforms (4.3 MB limit) if Forminit fails. Keys are never in source: they come from the `TTT_FORMINIT_KEY` / `TTT_FORMINIT_FORM` / `TTT_STATICFORMS_KEY` environment variables or a git-ignored `_secrets.py` (see `_secrets.example.py`). The release workflow writes `_secrets.py` from the repository secrets `SECRET_FORMINIT_API`, `SECRET_FORMINIT_TTT_FORM` and `STATICFORMS_API_KEY`. Every attempt and its result is written to `totaltraintool.log`.
 
 ### Behavior changes from 1.x
 * Connection errors (`USB Error: …`, `TCP Error: …`) now **stay visible** instead of being replaced by "Disconnected".

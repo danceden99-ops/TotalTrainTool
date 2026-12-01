@@ -30,8 +30,11 @@ jobs:
         shell: bash
         env:
           STATICFORMS_API_KEY: ${{ secrets.STATICFORMS_API_KEY }}
+          FORMINIT_API_KEY: ${{ secrets.SECRET_FORMINIT_API }}
+          FORMINIT_FORM_ID: ${{ secrets.SECRET_FORMINIT_TTT_FORM }}
         run: |
-          printf 'STATICFORMS_API_KEY = "%s"\n' "$STATICFORMS_API_KEY" > _secrets.py
+          printf 'STATICFORMS_API_KEY = "%s"\nFORMINIT_API_KEY = "%s"\nFORMINIT_FORM_ID = "%s"\n' \
+            "$STATICFORMS_API_KEY" "$FORMINIT_API_KEY" "$FORMINIT_FORM_ID" > _secrets.py
 
       - name: Build TotalTrainTool.exe
         run: |

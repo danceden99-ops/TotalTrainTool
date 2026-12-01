@@ -20,20 +20,30 @@ STATICFORMS_URL = "https://api.staticforms.dev/submit"
 STATICFORMS_HOST = "api.staticforms.dev"
 
 
-def _load_api_key() -> str:
-    """Key comes from the TTT_STATICFORMS_KEY env var or a git-ignored _secrets.py (never committed)."""
+def _load_secret(env_name: str, attr: str) -> str:
+    """Secrets come from an environment variable or a git-ignored _secrets.py (never committed)."""
     import os
-    key = os.environ.get("TTT_STATICFORMS_KEY", "").strip()
-    if key:
-        return key
+    val = os.environ.get(env_name, "").strip()
+    if val:
+        return val
     try:
-        from _secrets import STATICFORMS_API_KEY as file_key  # type: ignore
-        return str(file_key).strip()
+        import _secrets  # type: ignore
+        return str(getattr(_secrets, attr, "")).strip()
     except Exception:
         return ""
 
 
+def _load_api_key() -> str:
+    return _load_secret("TTT_STATICFORMS_KEY", "STATICFORMS_API_KEY")
+
+
 STATICFORMS_API_KEY = _load_api_key()
+
+# Forminit (preferred provider). Protected mode: the API key goes in the X-API-KEY header.
+FORMINIT_HOST = "forminit.com"
+FORMINIT_API_KEY = _load_secret("TTT_FORMINIT_KEY", "FORMINIT_API_KEY")
+FORMINIT_FORM_ID = _load_secret("TTT_FORMINIT_FORM", "FORMINIT_FORM_ID")
+FORMINIT_MAX_ZIP_BYTES = 20 * 1024 * 1024        # service limit is 25 MB per submission; leave headroom
 STATICFORMS_SUBJECT = "mr mass submission"
 
 # Free tier limit is 4.5 MB; keep zip under ~4.3 MB to leave room for multipart framing & text fields.
@@ -299,11 +309,13 @@ def check_connectivity(
 ) -> Tuple[bool, bool]:
     """Check (internet_reachable, withrottle_lnwi_reachable) via passive TCP connect."""
     internet_ok = False
-    try:
-        with socket.create_connection((staticforms_host, 443), timeout=timeout):
-            internet_ok = True
-    except Exception:
-        internet_ok = False
+    for host in (FORMINIT_HOST, staticforms_host):
+        try:
+            with socket.create_connection((host, 443), timeout=timeout):
+                internet_ok = True
+                break
+        except Exception:
+            continue
 
     lnwi_ok = False
     targets = [(withrottle_host or "192.168.7.1", int(withrottle_port or 12090))]
@@ -384,3 +396,119 @@ def submit_logs_to_staticforms(
         return False, f"HTTP {exc.code}: {err_body or exc.reason}"
     except Exception as exc:
         return False, f"Network error: {exc}"
+
+
+def forminit_configured() -> bool:
+    return bool(FORMINIT_API_KEY and FORMINIT_FORM_ID)
+
+
+def provider_zip_limit() -> int:
+    """Largest zip we can send: Forminit's limit if it is configured, otherwise the staticforms limit."""
+    return FORMINIT_MAX_ZIP_BYTES if forminit_configured() else MAX_ZIP_BYTES
+
+
+def _message_text(note: str, zip_filename: str, zip_len: int, included_files, notes) -> str:
+    lines = [
+        f"TotalTrainTool v{__version__} Log Submission",
+        f"Submitted: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}",
+        f"Archive: {zip_filename} ({zip_len:,} bytes)",
+        "",
+        "User Note:",
+        note.strip() or "(no note provided)",
+    ]
+    if included_files:
+        lines += ["", "Included Files:"] + [f"- {f}" for f in included_files]
+    if notes:
+        lines += ["", "Packaging Notes:"] + [f"- {n}" for n in notes]
+    return "\n".join(lines)
+
+
+def submit_logs_to_forminit(
+    name: str,
+    email: str,
+    note: str,
+    zip_bytes: bytes,
+    zip_filename: str,
+    included_files: Optional[List[str]] = None,
+    notes: Optional[List[str]] = None,
+    form_id: str = "",
+    api_key: str = "",
+    timeout: float = 60.0,
+) -> Tuple[bool, str]:
+    """POST the zipped logs to forminit.com (protected mode, API key in the X-API-KEY header)."""
+    form_id = form_id or FORMINIT_FORM_ID
+    api_key = api_key or FORMINIT_API_KEY
+    if not (form_id and api_key):
+        return False, "Forminit is not configured in this build."
+    if len(zip_bytes) > 25 * 1024 * 1024:
+        return False, "Archive is larger than Forminit's 25 MB limit."
+    fields = {
+        "fi-sender-fullName": name.strip() or "TotalTrainTool User",
+        "fi-text-message": _message_text(note, zip_filename, len(zip_bytes), included_files, notes),
+    }
+    email = email.strip()
+    if "@" in email and "." in email.split("@")[-1]:       # an invalid address would fail validation
+        fields["fi-sender-email"] = email
+    body, content_type = _encode_multipart(fields, "fi-file-logs", zip_filename, zip_bytes)
+    req = urllib.request.Request(
+        f"https://{FORMINIT_HOST}/f/{form_id}",
+        data=body,
+        method="POST",
+        headers={
+            "Content-Type": content_type,
+            "Accept": "application/json",
+            "X-API-KEY": api_key,
+            "User-Agent": f"TotalTrainTool/{__version__}",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = None
+            if 200 <= resp.status < 300 and isinstance(parsed, dict) and parsed.get("success"):
+                ref = (parsed.get("submission") or {}).get("hashId", "")
+                return True, "Logs submitted to developer successfully" + (f" (ref {ref})." if ref else ".")
+            if 200 <= resp.status < 300 and parsed is None:
+                return True, "Logs submitted to developer successfully."
+            return False, f"Forminit rejected the submission: {raw[:200]}"
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="replace")[:200]
+        return False, f"Forminit HTTP {exc.code}: {err_body or exc.reason}"
+    except Exception as exc:
+        return False, f"Network error: {exc}"
+
+
+def submit_logs(
+    name: str,
+    email: str,
+    note: str,
+    zip_bytes: bytes,
+    zip_filename: str,
+    included_files: Optional[List[str]] = None,
+    notes: Optional[List[str]] = None,
+) -> Tuple[bool, str]:
+    """Send logs to the developer: Forminit first, staticforms as the fallback. Every attempt is logged."""
+    log = logging.getLogger("totaltraintool")
+    errors: List[str] = []
+    if forminit_configured():
+        ok, msg = submit_logs_to_forminit(name, email, note, zip_bytes, zip_filename, included_files, notes)
+        (log.info if ok else log.error)("SUBMIT LOGS via Forminit: %s (%d bytes) -> %s", "OK" if ok else "FAILED",
+                                        len(zip_bytes), msg)
+        if ok:
+            return True, msg
+        errors.append(msg)
+    if STATICFORMS_API_KEY:
+        if len(zip_bytes) > MAX_ZIP_BYTES:
+            errors.append(f"Archive ({len(zip_bytes) / 1048576:.1f} MB) is too large for the backup service.")
+        else:
+            ok, msg = submit_logs_to_staticforms(name, email, note, zip_bytes, zip_filename, included_files, notes)
+            (log.info if ok else log.error)("SUBMIT LOGS via staticforms: %s -> %s", "OK" if ok else "FAILED", msg)
+            if ok:
+                return True, msg + (" (sent via backup service)" if errors else "")
+            errors.append(msg)
+    if not errors:
+        return False, "Log submission is not configured in this build."
+    return False, " | ".join(errors)

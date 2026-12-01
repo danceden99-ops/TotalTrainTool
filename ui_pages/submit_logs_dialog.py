@@ -11,7 +11,8 @@ from log_submitter import (
     check_connectivity,
     find_recent_capture_and_log_files,
     log_program_event,
-    submit_logs_to_staticforms,
+    provider_zip_limit,
+    submit_logs,
 )
 
 
@@ -87,7 +88,7 @@ def build(app_state):
 
             send_btn.disable()
             cancel_btn.disable()
-            status_lbl.set_text("Checking Internet connectivity to staticforms.dev...")
+            status_lbl.set_text("Checking Internet connectivity...")
             status_lbl.set_visibility(True)
 
             try:
@@ -105,7 +106,7 @@ def build(app_state):
                         )
                     else:
                         msg = (
-                            "Cannot reach api.staticforms.dev. Please check your Internet connection "
+                            "Cannot reach the log submission servers. Please check your Internet connection "
                             "and try submitting your logs again."
                         )
                     status_lbl.set_text(msg)
@@ -118,11 +119,12 @@ def build(app_state):
                     files,
                     CONFIG_FILE,
                     app_state.cfg,
+                    provider_zip_limit(),
                 )
                 stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
                 zip_name = f"TotalTrainTool_logs_{stamp}.zip"
                 ok, msg = await asyncio.to_thread(
-                    submit_logs_to_staticforms,
+                    submit_logs,
                     name_in.value or "",
                     email_in.value or "",
                     note_in.value or "",
