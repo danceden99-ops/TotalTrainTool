@@ -56,6 +56,7 @@ class Supervisor:
         self.colour = "red"
         self.stop_poll = threading.Event()
         self.icon = None
+        self.boot_launch = "--boot" in sys.argv     # first start of the server child follows a Windows sign-in
 
     # ---- web server child
     def server_running(self) -> bool:
@@ -66,7 +67,9 @@ class Supervisor:
             return
         log = open(APP_DIR / "tray_server.log", "ab")
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        self.proc = subprocess.Popen(launch_command(["--server"]), stdout=log, stderr=log, creationflags=flags,
+        args = ["--server"] + (["--boot"] if self.boot_launch else [])
+        self.boot_launch = False                     # only the first start applies the start-up delay
+        self.proc = subprocess.Popen(launch_command(args), stdout=log, stderr=log, creationflags=flags,
                                      cwd=str(APP_DIR))
 
     def stop_server(self) -> None:

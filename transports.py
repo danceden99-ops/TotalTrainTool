@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import threading
 import time
 from datetime import datetime
@@ -6,10 +7,17 @@ from typing import Callable, List, Optional, Tuple
 import serial
 
 from loconet_decoder import PacketEvent
+from retry_policy import RETRY_INTERVAL_S, RETRY_WINDOW_S, RetryWindow, abandoned_message, waiting_status
+
+log = logging.getLogger("totaltraintool")
 
 
 class DirectUSBTransport:
-    """Strictly passive read-only LocoNet listener over Windows USB COM port (DCS52/PR4)."""
+    """Strictly passive read-only LocoNet listener over Windows USB COM port (DCS52/PR4).
+
+    If the port cannot be opened (JMRI or another program holds it, or it is unplugged) it keeps trying every few
+    seconds for a limited time, then gives up and tells the user. Only one program can hold a COM port at a time.
+    """
 
     def __init__(
         self,
@@ -19,13 +27,19 @@ class DirectUSBTransport:
         on_packet: Callable[[bytes], None],
         on_status: Callable[[str], None],
         loop: asyncio.AbstractEventLoop,
+        on_abandon: Optional[Callable[[str, str], None]] = None,
+        retry_interval: float = RETRY_INTERVAL_S,
+        retry_window: float = RETRY_WINDOW_S,
     ) -> None:
         self.port = port
         self.baud = baud
         self.rtscts = rtscts
         self.on_packet = on_packet
         self.on_status = on_status
+        self.on_abandon = on_abandon
         self.loop = loop
+        self.retry_interval = retry_interval
+        self.retry_window = retry_window
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -39,8 +53,36 @@ class DirectUSBTransport:
         if self._thread and self._thread.is_alive():
             self._thread.join(timeout=1.5)
 
+    def _post(self, status: str) -> None:
+        self.loop.call_soon_threadsafe(self.on_status, status)
+
     def _run(self) -> None:
-        failed = False
+        retry = RetryWindow(self.retry_interval, self.retry_window)
+        what = f"the USB port {self.port}"
+        while not self._stop_event.is_set():
+            connected, err = self._session()
+            if self._stop_event.is_set():
+                break
+            if connected:
+                retry.reset()
+            d = retry.failure()
+            if d.log_it:
+                log.info("L2 USB %s (%s), attempt %d, %d s into the retry window",
+                         "connection lost" if connected else "not available", err or "closed", d.attempt, int(d.elapsed))
+            if d.give_up:
+                msg = abandoned_message(what, self.retry_window)
+                log.warning("L2 USB retry abandoned after %d attempts: %s", d.attempt, msg)
+                self._post("Gave up waiting for the USB port")
+                if self.on_abandon:
+                    self.loop.call_soon_threadsafe(self.on_abandon, "L2 USB", msg)
+                return
+            self._post(waiting_status(what, self.retry_window))
+            self._stop_event.wait(d.wait)
+        self._post("Disconnected")
+
+    def _session(self) -> Tuple[bool, str]:
+        """One open-and-read session. Returns (was connected, error class name)."""
+        connected = False
         try:
             with serial.Serial(
                 port=self.port,
@@ -51,7 +93,8 @@ class DirectUSBTransport:
                 rtscts=self.rtscts,
                 timeout=0.2,
             ) as ser:
-                self.loop.call_soon_threadsafe(self.on_status, f"Connected (USB {self.port} @ {self.baud})")
+                connected = True
+                self._post(f"Connected (USB {self.port} @ {self.baud})")
                 buf = bytearray()
                 expected_len: Optional[int] = None
 
@@ -73,17 +116,17 @@ class DirectUSBTransport:
                                 self.loop.call_soon_threadsafe(self.on_packet, pkt)
                                 buf.clear()
                                 expected_len = None
+            return connected, ""
         except Exception as exc:
-            failed = True
-            self.loop.call_soon_threadsafe(self.on_status, f"USB Error: {exc}")
-        finally:
-            # Keep the error text visible: only report a plain "Disconnected" after a clean stop.
-            if not failed:
-                self.loop.call_soon_threadsafe(self.on_status, "Disconnected")
+            return connected, type(exc).__name__
 
 
 class LocoNetOverTcpTransport:
-    """Strictly passive read-only listener for JMRI LocoNetOverTcp (default port 1234)."""
+    """Strictly passive read-only listener for JMRI LocoNetOverTcp (default port 1234).
+
+    If JMRI is not running yet it keeps trying every few seconds for a limited time (so TotalTrainTool can start
+    first at Windows sign-in), then gives up and tells the user. A lost connection starts a new retry window.
+    """
 
     def __init__(
         self,
@@ -91,11 +134,17 @@ class LocoNetOverTcpTransport:
         port: int,
         on_packet: Callable[[bytes], None],
         on_status: Callable[[str], None],
+        on_abandon: Optional[Callable[[str, str], None]] = None,
+        retry_interval: float = RETRY_INTERVAL_S,
+        retry_window: float = RETRY_WINDOW_S,
     ) -> None:
         self.host = host
         self.port = port
         self.on_packet = on_packet
         self.on_status = on_status
+        self.on_abandon = on_abandon
+        self.retry_interval = retry_interval
+        self.retry_window = retry_window
         self._task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
@@ -106,13 +155,45 @@ class LocoNetOverTcpTransport:
             self._task.cancel()
 
     async def _run(self) -> None:
-        writer = None
-        failed = False
+        retry = RetryWindow(self.retry_interval, self.retry_window)
+        what = f"JMRI LocoNetOverTcp at {self.host}:{self.port}"
+        abandoned = False
         try:
             self.on_status(f"Connecting to {self.host}:{self.port}...")
+            while True:
+                connected, err = await self._session()
+                if connected:
+                    retry.reset()
+                d = retry.failure()
+                if d.log_it:
+                    log.info("L2 TCP %s (%s), attempt %d, %d s into the retry window",
+                             "connection lost" if connected else "not available", err or "closed by server",
+                             d.attempt, int(d.elapsed))
+                if d.give_up:
+                    abandoned = True
+                    msg = abandoned_message(what, self.retry_window)
+                    log.warning("L2 TCP retry abandoned after %d attempts: %s", d.attempt, msg)
+                    self.on_status("Gave up waiting for JMRI LocoNetOverTcp")
+                    if self.on_abandon:
+                        self.on_abandon("L2 TCP", msg)
+                    return
+                self.on_status(waiting_status("JMRI LocoNetOverTcp", self.retry_window))
+                await asyncio.sleep(d.wait)
+        except asyncio.CancelledError:
+            pass
+        finally:
+            if not abandoned:
+                self.on_status("Disconnected")
+
+    async def _session(self) -> Tuple[bool, str]:
+        """One connect-and-read session. Returns (was connected, error class name)."""
+        writer = None
+        connected = False
+        try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(self.host, self.port), timeout=5.0
             )
+            connected = True
             self.on_status(f"Connected (JMRI TCP {self.host}:{self.port})")
             while True:
                 line = await reader.readline()
@@ -126,16 +207,14 @@ class LocoNetOverTcpTransport:
                         self.on_packet(pkt)
                     except ValueError:
                         continue
+            return connected, ""
         except asyncio.CancelledError:
-            pass
+            raise
         except Exception as exc:
-            failed = True
-            self.on_status(f"TCP Error: {exc}")
+            return connected, type(exc).__name__
         finally:
             if writer:
                 writer.close()
-            if not failed:
-                self.on_status("Disconnected")
 
 
 class SimulatorTransport:
@@ -282,11 +361,17 @@ class WiThrottlePassiveMonitor:
         port: int,
         on_event: Callable[[PacketEvent], None],
         on_metrics: Callable[[dict], None],
+        on_abandon: Optional[Callable[[str, str], None]] = None,
+        retry_interval: float = RETRY_INTERVAL_S,
+        retry_window: float = RETRY_WINDOW_S,
     ) -> None:
         self.host = host
         self.port = port
         self.on_event = on_event
         self.on_metrics = on_metrics
+        self.on_abandon = on_abandon
+        self.retry_interval = retry_interval
+        self.retry_window = retry_window
         self._task: Optional[asyncio.Task] = None
 
     def start(self) -> None:
@@ -297,7 +382,7 @@ class WiThrottlePassiveMonitor:
             self._task.cancel()
 
     async def _run(self) -> None:
-        writer = None
+        """Connect, and if the server is not there (or the link drops) retry for a limited time."""
         metrics = {
             "status": f"Connecting to {self.host}:{self.port}...",
             "server_version": "-",
@@ -308,6 +393,39 @@ class WiThrottlePassiveMonitor:
             "rejected": False,
         }
         self.on_metrics(metrics)
+        retry = RetryWindow(self.retry_interval, self.retry_window)
+        what = f"the WiThrottle server at {self.host}:{self.port}"
+        while True:
+            connected, rejected = await self._session(metrics)
+            if rejected:
+                # An LNWI at its client limit closes the connection at once. Retrying will not help until the
+                # user frees a device, so stop here and keep the "possible LNWI client limit" status.
+                return
+            if connected:
+                retry.reset()
+            d = retry.failure()
+            if d.log_it:
+                log.info("L3 WiThrottle %s, attempt %d, %d s into the retry window",
+                         "connection lost" if connected else "not available", d.attempt, int(d.elapsed))
+            if d.give_up:
+                msg = abandoned_message(what, self.retry_window)
+                log.warning("L3 WiThrottle retry abandoned after %d attempts: %s", d.attempt, msg)
+                metrics["status"] = "Gave up waiting for the WiThrottle server"
+                metrics["rejected"] = False
+                self.on_metrics(metrics)
+                if self.on_abandon:
+                    self.on_abandon("L3 WiThrottle", msg)
+                return
+            metrics["status"] = waiting_status("the WiThrottle server", self.retry_window)
+            metrics["rejected"] = False
+            self.on_metrics(metrics)
+            await asyncio.sleep(d.wait)
+
+    async def _session(self, metrics: dict) -> Tuple[bool, bool]:
+        """One connect-and-read session. Returns (was connected, rejected by the server at once)."""
+        writer = None
+        connected = False
+        rejected = False
         lines_rx = 0
         try:
             t0 = time.perf_counter()
@@ -315,6 +433,7 @@ class WiThrottlePassiveMonitor:
                 asyncio.open_connection(self.host, self.port), timeout=5.0
             )
             connected_at = time.perf_counter()
+            connected = True
             metrics["latency_ms"] = f"{(connected_at - t0) * 1000:.1f} ms"
             metrics["status"] = f"Connected ({self.host}:{self.port})"
             self.on_metrics(metrics)
@@ -327,6 +446,7 @@ class WiThrottlePassiveMonitor:
                     if lines_rx == 0 and (time.perf_counter() - connected_at) < self.REJECT_WINDOW_S:
                         metrics["status"] = "Closed by server immediately (possible LNWI client limit)"
                         metrics["rejected"] = True
+                        rejected = True
                     else:
                         metrics["status"] = "Disconnected (closed by server)"
                     self.on_metrics(metrics)
@@ -350,13 +470,17 @@ class WiThrottlePassiveMonitor:
                     PacketEvent(ts, "L3-WiThrottle", "WITHROTTLE", "-", msg, msg.encode().hex(" ").upper())
                 )
         except asyncio.CancelledError:
-            pass
+            raise
         except Exception as exc:
-            metrics["status"] = f"Error / Full (check 4-device LNWI limit): {exc}"
-            self.on_metrics(metrics)
+            if connected:
+                metrics["status"] = f"Error: {exc}"
+                self.on_metrics(metrics)
+            # Not connected: the retry loop reports "Waiting..." and, after the window, "Gave up...". The status is
+            # not changed on every failed attempt, so the program log is not filled with repeats.
         finally:
             if writer:
                 writer.close()
             if metrics["status"].startswith("Connected"):
                 metrics["status"] = "Disconnected"
                 self.on_metrics(metrics)
+        return connected, rejected

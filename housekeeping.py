@@ -11,8 +11,10 @@ log = logging.getLogger("totaltraintool")
 LIMIT_PATTERNS = ("dcc_alerts_*.csv", "dcc_alertlog_*.csv", "dcc_stream_*.csv")
 # Everything the housekeeping page lists (and may delete). Anything else in the folder is never touched.
 # The Analysis page keeps copies of prompts and reports in two sub-folders of the log folder. They are listed
-# (as "ai_prompts/<file>" and "ai_reports/<file>") so they can be deleted here, but never count toward the CSV limit.
-AI_PATTERNS = ("ai_prompts/ttt_ai_prompt_*.md", "ai_reports/ttt_analysis_report_*.docx")
+# (as "ai_prompts/<file>", "ai_reports/<file>" and "ai_transcripts/<file>") so they can be deleted here, but never
+# count toward the CSV limit.
+AI_PATTERNS = ("ai_prompts/ttt_ai_prompt_*.md", "ai_reports/ttt_analysis_report_*.docx",
+               "ai_transcripts/ttt_ai_chat_*.md")
 LISTED_PATTERNS = LIMIT_PATTERNS + ("dcc_session_*.csv", "dcc_session_*.json", "totaltraintool.log*") + AI_PATTERNS
 
 
@@ -22,6 +24,8 @@ def _kind(name: str) -> str:
         return "Gemini prompt copy"
     if n.startswith("ai_reports/"):
         return "Analysis report"
+    if n.startswith("ai_transcripts/"):
+        return "Gemini chat transcript"
     if n.startswith("dcc_stream_"):
         return "Stream log (continuous)"
     if n.startswith("dcc_alertlog_"):
@@ -69,7 +73,8 @@ def location_text(folder) -> str:
     them in File Explorer to copy or delete files by hand."""
     base = Path(folder).resolve()
     lines = [f"Log files and exports:  {base}"]
-    for sub, what in (("ai_prompts", "Gemini prompt copies"), ("ai_reports", "Analysis reports")):
+    for sub, what in (("ai_prompts", "Gemini prompt copies"), ("ai_reports", "Analysis reports"),
+                      ("ai_transcripts", "Gemini chat transcripts")):
         p = base / sub
         lines.append(f"{what}:  {p}" + ("" if p.is_dir() else "   (not created yet)"))
     return "\n".join(lines)

@@ -128,7 +128,7 @@ class LiveTestTests(unittest.TestCase):
         with self.assertLogs("totaltraintool", "INFO") as cm:
             ac.test_key(GOOD, _open=lambda u, k, t: Resp(MODELS_PAGE_2))
         text = "\n".join(cm.output)
-        self.assertIn("AI key test: valid", text)
+        self.assertIn("AI key test (gemini): valid", text)
         self.assertIn("models=3", text)
         self.assertNotIn(GOOD, text)
         self.assertNotIn("AIza", text)
@@ -218,6 +218,150 @@ class SavedModelTests(unittest.TestCase):
         w = ac.check_saved_model("gemini-1.5-flash", self.models)
         self.assertIn("gemini-1.5-flash", w)
         self.assertIn("no longer offered", w)
+
+
+def ok_reply(text="Hello", **extra):
+    d = {"candidates": [{"content": {"role": "model", "parts": [{"text": text}]}, "finishReason": "STOP"}],
+         "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 7}}
+    d.update(extra)
+    return d
+
+
+class ChatTests(unittest.TestCase):
+    TURNS = [("user", "SECRET-QUESTION about loco 3")]
+
+    def run_chat(self, outcome, turns=None, **kw):
+        seen = {}
+
+        def opener(url, key, body, timeout):
+            seen.update(url=url, key=key, body=json.loads(body.decode()), timeout=timeout)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return Resp(outcome)
+
+        res = ac.chat(GOOD, kw.pop("model", "gemini-2.5-flash"), kw.pop("system", "RULES"), turns or self.TURNS,
+                      _open=opener, **kw)
+        return res, seen
+
+    def test_success_and_request_shape(self):
+        res, seen = self.run_chat(ok_reply("The answer"))
+        self.assertTrue(res.success)
+        self.assertEqual((res.status, res.reply_text, res.prompt_tokens, res.reply_tokens), ("ok", "The answer", 120, 7))
+        self.assertTrue(seen["url"].endswith("/models/gemini-2.5-flash:generateContent"))
+        self.assertNotIn(GOOD, seen["url"])                         # the key goes in a header, never the URL
+        self.assertEqual(seen["key"], GOOD)
+        self.assertEqual(seen["body"]["systemInstruction"]["parts"][0]["text"], "RULES")
+        self.assertEqual(seen["body"]["contents"], [{"role": "user", "parts": [{"text": self.TURNS[0][1]}]}])
+
+    def test_history_roles_are_sent_in_order(self):
+        turns = [("user", "a"), ("model", "b"), ("user", "c")]
+        _, seen = self.run_chat(ok_reply(), turns=turns)
+        self.assertEqual([c["role"] for c in seen["body"]["contents"]], ["user", "model", "user"])
+
+    def test_no_system_text_means_no_system_field(self):
+        _, seen = self.run_chat(ok_reply(), system="")
+        self.assertNotIn("systemInstruction", seen["body"])
+
+    def test_parts_are_joined_and_thoughts_skipped(self):
+        data = {"candidates": [{"content": {"parts": [{"text": "hidden", "thought": True}, {"text": "A"}, {"text": "B"}]},
+                                "finishReason": "STOP"}]}
+        self.assertEqual(self.run_chat(data)[0].reply_text, "AB")
+
+    def test_truncated_reply_is_flagged(self):
+        data = ok_reply()
+        data["candidates"][0]["finishReason"] = "MAX_TOKENS"
+        res, _ = self.run_chat(data)
+        self.assertTrue(res.success and res.truncated)
+
+    def test_429_with_retry_info(self):
+        body = {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "You exceeded your current quota",
+                          "details": [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "27s"}]}}
+        res, _ = self.run_chat(http_error(429, body))
+        self.assertEqual((res.status, res.http_status, res.retry_after_s), ("rate_limited", 429, 27.0))
+        self.assertTrue(res.fallback_recommended)
+        self.assertIn("about 27 seconds", res.error_message)
+        self.assertIn("usage page", res.error_message)
+
+    def test_429_retry_in_message_and_bare(self):
+        res, _ = self.run_chat(http_error(429, {"error": {"message": "Quota exceeded. Please retry in 27.966937085s."}}))
+        self.assertAlmostEqual(res.retry_after_s, 27.97, places=1)
+        bare, _ = self.run_chat(http_error(429, {"error": {"message": "Resource has been exhausted (e.g. check quota)."}}))
+        self.assertEqual((bare.status, bare.retry_after_s), ("rate_limited", None))
+        self.assertNotIn("suggests waiting", bare.error_message)
+
+    def test_other_http_errors(self):
+        cases = [
+            (401, {"error": {"message": "x"}}, "invalid_key"),
+            (400, {"error": {"message": "API key not valid. Please pass a valid API key.", "details": [{"reason": "API_KEY_INVALID"}]}}, "invalid_key"),
+            (403, {"error": {"message": "denied"}}, "forbidden"),
+            (404, {"error": {"message": "models/x is not found"}}, "model_not_found"),
+            (400, {"error": {"message": "The input token count exceeds the maximum number of tokens allowed 1048576."}}, "too_long"),
+            (503, {"error": {"message": "The model is overloaded."}}, "server_busy"),
+            (418, {"error": {"message": "teapot"}}, "error"),
+        ]
+        for code, body, status in cases:
+            res, _ = self.run_chat(http_error(code, body))
+            self.assertEqual((res.status, res.success), (status, False), code)
+            self.assertTrue(res.error_message)
+        self.assertTrue(self.run_chat(http_error(404, {}))[0].fallback_recommended)
+
+    def test_blocked_and_empty_answers(self):
+        res, _ = self.run_chat({"promptFeedback": {"blockReason": "SAFETY"}})
+        self.assertEqual(res.status, "blocked")
+        res, _ = self.run_chat({"candidates": [{"finishReason": "SAFETY"}]})
+        self.assertEqual(res.status, "blocked")
+        res, _ = self.run_chat({"candidates": []})
+        self.assertEqual(res.status, "empty")
+        res, _ = self.run_chat({"candidates": [{"content": {"parts": [{"text": "  "}]}, "finishReason": "STOP"}]})
+        self.assertEqual(res.status, "empty")
+
+    def test_network_failures(self):
+        self.assertEqual(self.run_chat(urllib.error.URLError("no route"))[0].status, "offline")
+        self.assertEqual(self.run_chat(OSError("down"))[0].status, "offline")
+        self.assertEqual(self.run_chat(TimeoutError())[0].status, "timeout")
+        self.assertEqual(self.run_chat(urllib.error.URLError(TimeoutError("slow")))[0].status, "timeout")
+        bad = self.run_chat(ValueError("junk"))[0]
+        self.assertEqual(bad.status, "error")
+
+    def test_bad_inputs_make_no_call(self):
+        calls = []
+
+        def opener(*a):
+            calls.append(a)
+            return Resp(ok_reply())
+
+        for key, model, turns in [("", "m", self.TURNS), (GOOD, "", self.TURNS), (GOOD, "x/../y", self.TURNS),
+                                  (GOOD, "m", []), (GOOD, "m", [("model", "hi")])]:
+            self.assertFalse(ac.chat(key, model, "", turns, _open=opener).success)
+        self.assertEqual(calls, [])
+
+    def test_log_line_has_counts_but_never_key_text_or_answer(self):
+        with self.assertLogs("totaltraintool", level="INFO") as cm:
+            self.run_chat(ok_reply("PRIVATE-ANSWER"))
+        text = " ".join(cm.output)
+        self.assertIn("AI CHAT send", text)
+        self.assertIn("status=ok", text)
+        for secret in (GOOD, "SECRET-QUESTION", "PRIVATE-ANSWER", "RULES"):
+            self.assertNotIn(secret, text)
+
+    def test_test_chat_sends_a_tiny_request(self):
+        seen = {}
+
+        def opener(url, key, body, timeout):
+            seen["body"] = json.loads(body.decode())
+            return Resp(ok_reply("OK"))
+
+        res = ac.test_chat(GOOD, "gemini-2.5-flash", _open=opener)
+        self.assertTrue(res.success)
+        self.assertEqual(seen["body"]["contents"][0]["parts"][0]["text"], ac.TEST_CHAT_PROMPT)
+
+    def test_model_input_limit(self):
+        self.assertEqual(ac.model_input_limit(GOOD, "gemini-2.5-flash", _open=lambda u, k, t: Resp({"inputTokenLimit": 1048576})), 1048576)
+        self.assertEqual(ac.model_input_limit(GOOD, "gemini-2.5-flash", _open=lambda u, k, t: (_ for _ in ()).throw(OSError())), 0)
+        self.assertEqual(ac.model_input_limit("", "m"), 0)
+
+    def test_estimate_tokens(self):
+        self.assertEqual((ac.estimate_tokens(""), ac.estimate_tokens("abcd"), ac.estimate_tokens("abcde")), (0, 1, 2))
 
 
 if __name__ == "__main__":

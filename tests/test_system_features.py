@@ -268,7 +268,7 @@ class HousekeepingTests(unittest.TestCase):
         self.assertIn(str(self.dir.resolve() / "ai_prompts"), txt)
         self.assertIn("not created yet", txt)
         (self.dir / "ai_reports").mkdir()
-        self.assertEqual(self.hk.location_text(self.dir).count("not created yet"), 1)
+        self.assertEqual(self.hk.location_text(self.dir).count("not created yet"), 2)
 
     def test_open_folder_creates_missing_folder_and_launches(self):
         seen = []

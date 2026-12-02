@@ -42,6 +42,7 @@ class AppConfig:
     # --- Release 2.x: system integration (Windows) ---
     run_as_tray: bool = False           # Launch as a system-tray app supervising the web server
     run_at_boot: bool = False           # Start with Windows (HKCU Run key); off by default
+    boot_delay_sec: int = 0             # Seconds to wait before listening, on a start from Windows sign-in (0-600)
 
     # --- Release 2.x: user interface ---
     ui_mode: str = "technician"         # "operator" hides DIAGNOSE / FLEET navigation groups
@@ -76,8 +77,14 @@ class AppConfig:
     # --- Release 3.x: AI-assisted analysis ---
     ai_include_roster: bool = True      # Put JMRI roster names / function labels into the digest and prompt
     ai_max_rows: int = 150              # Most event rows included in a generated prompt (20-400)
+    ai_enabled: bool = True             # False = "Disable AI functions" chosen in Setup: AI Assist is greyed out, nothing is sent
     gemini_api_key: str = ""            # Optional free Google AI Studio key (stored only here; redacted in Submit Logs)
-    gemini_model: str = ""              # Chosen from the live model list for the key; never hard-coded
+    gemini_model: str = ""              # Legacy (3.0/early 3.1): moved into ai_primary_* the first time AI settings are saved
+    groq_api_key: str = ""              # Optional free Groq key (console.groq.com/keys); stored only here, redacted in Submit Logs
+    ai_primary_provider: str = ""       # "gemini" or "groq": which provider the chat uses by default
+    ai_primary_model: str = ""          # chosen from that provider's live model list; never hard-coded
+    ai_backup_provider: str = ""        # backup may be on either provider; "" = no backup
+    ai_backup_model: str = ""           # tried once, automatically, when the primary is busy, limited or gone
 
 
 def load_config() -> AppConfig:

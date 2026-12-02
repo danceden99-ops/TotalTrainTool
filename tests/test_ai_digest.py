@@ -292,3 +292,50 @@ class AlertContextTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class MergeRepeatsTests(unittest.TestCase):
+    @staticmethod
+    def row(t, addr, summary, typ="SPEED"):
+        return {"timestamp": t, "event_type": typ, "address": addr, "summary": summary, "is_alert": False,
+                "layer": "L2-LocoNet", "raw": "", "category": ""}
+
+    def test_interleaved_repeats_are_folded_per_loco(self) -> None:
+        rows = []
+        for sec in range(1, 7):                              # two locos each repeating a speed every second
+            rows.append(self.row(f"10:00:0{sec}", "3", "Speed 20"))
+            rows.append(self.row(f"10:00:0{sec}.5", "4165", "Speed 30"))
+        rows.append(self.row("10:00:08", "3", "Speed 0"))
+        merged = ad.merge_repeats(rows)
+        self.assertEqual([(g["row"]["address"], g["reps"]) for g in merged], [("3", 6), ("4165", 6), ("3", 1)])
+        text = ad.format_rows(rows)
+        self.assertEqual(len(text.splitlines()), 3)
+        self.assertIn("[x6, repeated until 10:00:06]", text)
+        self.assertIn("[x6, repeated until 10:00:06.5]", text)
+
+    def test_a_long_gap_starts_a_new_line(self) -> None:
+        rows = [self.row("10:00:00", "3", "Speed 20"), self.row("10:00:05", "3", "Speed 20"),
+                self.row("10:01:00", "3", "Speed 20")]
+        self.assertEqual([g["reps"] for g in ad.merge_repeats(rows)], [2, 1])
+
+    def test_different_text_or_address_is_never_folded(self) -> None:
+        rows = [self.row("10:00:00", "3", "Speed 20"), self.row("10:00:01", "3", "Speed 21"),
+                self.row("10:00:02", "4", "Speed 20"), self.row("10:00:03", "3", "Speed 20", typ="DIR")]
+        self.assertEqual([g["reps"] for g in ad.merge_repeats(rows)], [1, 1, 1, 1])
+
+    def test_unreadable_times_fold_only_neighbours(self) -> None:
+        a, b = self.row("?", "3", "X"), self.row("?", "4", "Y")
+        merged = ad.merge_repeats([a, a, b, a])
+        self.assertEqual([g["reps"] for g in merged], [2, 1, 1])
+
+    def test_midnight_wrap_is_not_folded(self) -> None:
+        rows = [self.row("23:59:59", "3", "Speed 20"), self.row("00:00:01", "3", "Speed 20")]
+        self.assertEqual([g["reps"] for g in ad.merge_repeats(rows)], [1, 1])
+
+    def test_prompt_is_rules_plus_data(self) -> None:
+        d = ad.build_digest([self.row("10:00:00", "3", "Speed 20")], [], None, "t", False)
+        full = ad.build_prompt(d, [self.row("10:00:00", "3", "Speed 20")], "what happened?", None, False)
+        data, n = ad.build_data_text(d, [self.row("10:00:00", "3", "Speed 20")], "what happened?", None, False)
+        self.assertTrue(full.startswith(ad.PREAMBLE))
+        self.assertTrue(full.endswith(data))
+        self.assertNotIn("RULES FOR YOUR ANSWER", data)

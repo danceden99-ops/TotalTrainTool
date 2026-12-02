@@ -76,3 +76,36 @@ class ReportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ScreenViewTests(unittest.TestCase):
+    def view(self, evs=EVENTS, als=ALERTS, roster=None, include=True):
+        d = ad.build_digest(evs, als, roster, "dcc_session_20261201_174214.csv", include)
+        return rep.screen_markdown(d, evs, als, roster, include)
+
+    def test_sections_and_content(self):
+        md = self.view()
+        for text in ("Local analysis (on screen)", "Summary of findings", "#### Alerts", "2026-12-01", "NULL move",
+                     "Around the most important alerts", "no AI was used"):
+            self.assertIn(text, md)
+        self.assertIn("| First seen |", md)
+
+    def test_private_details_removed_and_pipes_safe(self):
+        md = self.view()
+        for bad in ("192.168.7.1", "C:\\Users", "bob"):
+            self.assertNotIn(bad, md)
+        self.assertEqual(rep._cell("a|b\nc"), "a/b c")
+
+    def test_roster_names_follow_switch(self):
+        self.assertIn("UP 4014", self.view(roster=FakeRoster(), include=True))
+        self.assertNotIn("UP 4014", self.view(roster=FakeRoster(), include=False))
+
+    def test_empty_data(self):
+        md = self.view([], [])
+        self.assertIn("No alerts in this data.", md)
+        self.assertIn("No activity data was loaded.", md)
+
+    def test_long_alert_list_is_shortened_and_points_to_the_report(self):
+        many = [dict(ALERTS[0], stamp=f"2026-12-01 17:{i:02d}:00", message=f"m{i}") for i in range(30)]
+        md = self.view(als=many)
+        self.assertIn("more alert(s) are in the Word report", md)

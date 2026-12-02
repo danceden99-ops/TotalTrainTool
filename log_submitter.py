@@ -129,15 +129,27 @@ def log_program_event(
 
 
 def find_recent_capture_and_log_files(log_dir: Path) -> List[Path]:
-    """Return capture/log files in log_dir sorted newest-first."""
+    """Return files to submit: the program log and its rotated backups first (always the most
+    useful for troubleshooting), then capture/log files in log_dir newest-first."""
     if not log_dir.exists() or not log_dir.is_dir():
         return []
+    program_names = [PROGRAM_LOG_FILENAME] + [f"{PROGRAM_LOG_FILENAME}.{i}" for i in (1, 2)]
+    program = []
+    for name in program_names:
+        p = log_dir / name
+        try:
+            if p.is_file() and p.stat().st_size > 0:
+                program.append(p)
+        except OSError:
+            pass
+    skip = {p.name for p in program}
     files = [
         p for p in log_dir.iterdir()
         if p.is_file() and p.suffix.lower() in CAPTURE_EXTENSIONS and p.stat().st_size > 0
+        and p.name not in skip
     ]
     files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-    return files
+    return program + files
 
 
 def sanitize_config_dict(raw: Dict[str, Any]) -> Dict[str, Any]:

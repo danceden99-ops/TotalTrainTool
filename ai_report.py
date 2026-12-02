@@ -225,3 +225,85 @@ def write_report(path: Path, d, events, alerts, roster=None, include_roster: boo
     path.parent.mkdir(parents=True, exist_ok=True)
     build_report(d, events, alerts, roster, include_roster, version).save(path)
     return path
+
+
+# ----------------------------------------------------------------------------- on-screen version (same material, shorter)
+SCREEN_ALERT_ROWS = 15
+SCREEN_DETAIL_ALERTS = 3
+SCREEN_CONTEXT_ROWS = 12
+SCREEN_NOTABLE_ROWS = 20
+
+
+def _cell(text) -> str:
+    return _s(text).replace("|", "/").replace("\n", " ")
+
+
+def _md_table(headers: List[str], rows: List[List[str]]) -> List[str]:
+    out = ["| " + " | ".join(headers) + " |", "|" + "|".join(" --- " for _ in headers) + "|"]
+    out += ["| " + " | ".join(_cell(c) for c in r) + " |" for r in rows]
+    return out + [""]
+
+
+def screen_markdown(d: ad.SessionDigest, events: List[dict], alerts: List[dict], roster=None,
+                    include_roster: bool = True) -> str:
+    """The local analysis for viewing on screen: the same facts as the Word report, with fewer rows. Local only, no AI.
+    Scrubbed of IP addresses, paths, Wi-Fi names and keys."""
+    use_roster = bool(include_roster and roster is not None and getattr(roster, "count", 0))
+    new_alerts = sorted([a for a in alerts if a.get("new", True)] or alerts, key=lambda a: a.get("stamp", ""))
+    dates = collected_dates(d, alerts)
+    out: List[str] = ["### Local analysis (on screen)", "",
+                      f"Data source: {_s(d.source) or 'unnamed'}. Collected on: "
+                      f"{', '.join(dates) if dates else 'date not recorded (events carry time of day only)'}. "
+                      f"Roster names {'included' if use_roster else 'not included'}.", "",
+                      "#### Summary of findings", ""]
+    out += [f"- {f}" for f in findings(d, alerts)] + [""]
+
+    out += ["#### Alerts", ""]
+    if new_alerts:
+        shown = new_alerts[:SCREEN_ALERT_ROWS]
+        out += _md_table(["First seen", "Severity", "Category", "Message", "Count"],
+                         [[a.get("stamp", ""), a["severity"], a["category"], a["message"], str(a["count"])] for a in shown])
+        if len(new_alerts) > len(shown):
+            out += [f"_{len(new_alerts) - len(shown)} more alert(s) are in the Word report and the log files._", ""]
+    else:
+        out += ["No alerts in this data.", ""]
+
+    out += ["#### Activity", ""]
+    if d.locos:
+        out += _md_table(["Loco", "Name", "Events", "Speed changes", "Function changes"],
+                         [[l["address"], l.get("name") or "-", str(l["events"]), str(l["speed_changes"]),
+                           str(l["functions"])] for l in d.locos[:12]])
+    if d.turnouts:
+        out += _md_table(["Turnout", "Commands", "Throws"],
+                         [[t["address"], str(t["commands"]), str(t["throws"])] for t in d.turnouts[:12]])
+    if d.sensors:
+        out += _md_table(["Sensor", "Times occupied", "State changes"],
+                         [[s["name"], str(s["occupied"]), str(s["changes"])] for s in d.sensors[:12]])
+    if d.types:
+        out += _md_table(["Event type", "Count"], [[k, f"{v:,}"] for k, v in
+                                                  sorted(d.types.items(), key=lambda kv: -kv[1])[:10]])
+    if not (d.locos or d.turnouts or d.sensors or d.types):
+        out += ["No activity data was loaded.", ""]
+
+    wanted = [a for a in sorted(new_alerts, key=lambda a: (-ad.SEV_RANK.get(a["severity"], 0), a.get("stamp", "")))
+              if a["severity"] in ("critical", "warning")] or list(new_alerts)
+    wanted = sorted(wanted[:SCREEN_DETAIL_ALERTS], key=lambda a: a.get("stamp", ""))
+    if wanted:
+        out += ["#### Around the most important alerts", ""]
+    for a in wanted:
+        out += [f"**{a['severity'].title()} {a['category']} alert at {_s(a.get('stamp', ''))}:** {_s(a['message'])}", ""]
+        rows = [events[i] for i in ad.alert_context_rows(events, [a])]
+        lines = compact(rows, roster, use_roster)[:SCREEN_CONTEXT_ROWS]
+        out += (_md_table(["Time", "Type", "Address", "What happened"], lines) if lines else
+                ["_No matching events in the loaded data for this alert._", ""])
+    notable = [e for e in events if e["is_alert"] or e["event_type"] in ("ERROR", "ALERT", "POWER")]
+    if notable:
+        shown = (notable[:SCREEN_NOTABLE_ROWS // 2] + notable[-(SCREEN_NOTABLE_ROWS // 2):]
+                 if len(notable) > SCREEN_NOTABLE_ROWS else notable)
+        out += ["#### Power, error and alert events", ""]
+        out += _md_table(["Time", "Type", "Address", "What happened"], compact(shown, roster, use_roster))
+        if len(notable) > len(shown):
+            out += [f"_{len(notable)} such events in all; the first and last {len(shown) // 2} are shown._", ""]
+    out += ["_This view is a shortened version of the Word report (Build report). It was produced on this PC; no AI was "
+            "used and nothing was sent anywhere._"]
+    return "\n".join(out)

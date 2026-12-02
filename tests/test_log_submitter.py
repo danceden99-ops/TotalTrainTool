@@ -50,6 +50,20 @@ class LogSubmitterTests(unittest.TestCase):
             found = log_submitter.find_recent_capture_and_log_files(d)
             self.assertEqual([p.name for p in found], ["new.json", "old.csv"])
 
+    def test_program_log_and_backups_come_first(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            for name, mt in (("totaltraintool.log", 100), ("totaltraintool.log.1", 90),
+                             ("totaltraintool.log.2", 80), ("big.csv", 5000), ("new.json", 6000)):
+                f = d / name
+                f.write_text("x\n", encoding="utf-8")
+                os.utime(f, (mt, mt))
+            (d / "ai_prompts").mkdir()
+            (d / "ai_prompts" / "p.md").write_text("x", encoding="utf-8")
+            found = [p.name for p in log_submitter.find_recent_capture_and_log_files(d)]
+            self.assertEqual(found, ["totaltraintool.log", "totaltraintool.log.1",
+                                     "totaltraintool.log.2", "new.json", "big.csv"])
+
     def test_sanitize_config_redacts_wifi_passwords(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             cfg_path = Path(td) / "sniffer_config.json"

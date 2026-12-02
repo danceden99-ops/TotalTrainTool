@@ -418,36 +418,69 @@ def select_rows(events: List[dict], question: str, max_rows: int = 150,
     return rows
 
 
-def format_rows(rows: List[dict], roster=None, include_roster: bool = True) -> str:
-    """One line per event; a run of identical consecutive events (a speed repeated every second, say) is shown once
-    with a repeat count and the time of the last one."""
-    out: List[str] = []
-    prev = None
+MERGE_GAP_S = 10.0     # identical events closer together than this are folded into one line
+
+
+def merge_repeats(rows: List[dict]) -> List[dict]:
+    """Fold repeats of the same event (same type, address and text) into one entry: the first occurrence is kept and the
+    count and last time are noted. Repeats may have other events between them (two locos each repeating a speed every
+    second), as long as each repeat follows the previous one within MERGE_GAP_S seconds. Rows whose time cannot be read
+    are folded only when they directly follow each other. Order is by first occurrence, so the story stays in time order."""
+    out: List[dict] = []
+    open_groups: Dict[tuple, dict] = {}
     for e in rows:
         key = (e["event_type"], e["address"], e["summary"])
-        if key == prev:
-            reps += 1
-            last = e["timestamp"]
-            out[-1] = f"{first_line}  [x{reps}, repeated until {last}]"
-            continue
+        s = _secs(e["timestamp"])
+        g = open_groups.get(key)
+        if g is not None:
+            if s is not None and g["last_s"] is not None:
+                near = 0 <= s - g["last_s"] <= MERGE_GAP_S
+            else:
+                near = out[-1] is g
+            if near:
+                g["reps"] += 1
+                g["last"], g["last_s"] = e["timestamp"], s
+                continue
+        g = {"row": e, "reps": 1, "last": e["timestamp"], "last_s": s}
+        open_groups[key] = g
+        out.append(g)
+    return out
+
+
+def format_rows(rows: List[dict], roster=None, include_roster: bool = True) -> str:
+    """One line per distinct event. A repeated event (a speed sent again every second, say) is shown once with a repeat
+    count and the time of the last one; see merge_repeats."""
+    lines: List[str] = []
+    for g in merge_repeats(rows):
+        e = g["row"]
         nm = ""
         if include_roster and roster is not None and roster.count and _addr_int(e["address"]):
             nm = roster.name_for(e["address"], "")
-        first_line = f"{e['timestamp']} {e['event_type']} {e['address']}{' (' + nm + ')' if nm else ''}: {e['summary']}"
-        out.append(first_line)
-        prev, reps = key, 1
-    return "\n".join(out)
+        line = f"{e['timestamp']} {e['event_type']} {e['address']}{' (' + nm + ')' if nm else ''}: {e['summary']}"
+        if g["reps"] > 1:
+            line += f"  [x{g['reps']}, repeated until {g['last']}]"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def build_data_text(digest: SessionDigest, events: List[dict], question: str, roster=None,
+                    include_roster: bool = True, max_rows: int = 150, alerts: Optional[List[dict]] = None) -> Tuple[str, int]:
+    """The data part of a prompt (digest, relevant event rows, question) without the rules. Returns (text, row count).
+    Scrubbed of IPs, paths, Wi-Fi names and keys."""
+    q = (question or "").strip() or QUICK_PROMPTS["Summarize this session"]
+    rows = select_rows(events, q, max_rows, alerts)
+    parts = [digest_text(digest, include_roster), ""]
+    if rows:
+        what = "power/error rows and the events around each alert" if alerts else "power/error rows"
+        parts += [f"RELEVANT EVENT ROWS ({len(rows)} shown, oldest first; {what}; repeats of the same event within "
+                  f"{int(MERGE_GAP_S)} seconds are merged into one line with a count):",
+                  format_rows(rows, roster, include_roster), ""]
+    parts += ["QUESTION:", q]
+    return scrub("\n".join(parts)), len(rows)
 
 
 def build_prompt(digest: SessionDigest, events: List[dict], question: str, roster=None,
                  include_roster: bool = True, max_rows: int = 150, alerts: Optional[List[dict]] = None) -> str:
-    """The text to paste into Gemini (or send in-app). Scrubbed of IPs, paths, Wi-Fi names and keys."""
-    q = (question or "").strip() or QUICK_PROMPTS["Summarize this session"]
-    rows = select_rows(events, q, max_rows, alerts)
-    parts = [PREAMBLE, "", digest_text(digest, include_roster), ""]
-    if rows:
-        what = "power/error rows and the events around each alert" if alerts else "power/error rows"
-        parts += [f"RELEVANT EVENT ROWS ({len(rows)} shown, oldest first; {what}; identical repeats are merged):",
-                  format_rows(rows, roster, include_roster), ""]
-    parts += ["QUESTION:", q]
-    return scrub("\n".join(parts))
+    """The text to paste into Gemini: the rules, then the data and question. Scrubbed of IPs, paths, Wi-Fi names and keys."""
+    data, _ = build_data_text(digest, events, question, roster, include_roster, max_rows, alerts)
+    return scrub(PREAMBLE + "\n\n" + data)

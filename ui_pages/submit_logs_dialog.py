@@ -51,7 +51,7 @@ def build(app_state):
             total_kb = sum(p.stat().st_size for p in files) / 1024.0
             summary_lbl.set_text(
                 f"Found {len(files)} capture/log file(s) ({total_kb:.1f} KB uncompressed). "
-                "Sanitized sniffer_config.json (Wi-Fi passwords redacted) will be included, "
+                "The program log (with its two older backups) and a sanitized sniffer_config.json (Wi-Fi passwords and API keys redacted) are always included, "
                 "and the zip will be trimmed if needed to stay under 4.5 MB."
             )
             preview = [p.name for p in files[:6]]

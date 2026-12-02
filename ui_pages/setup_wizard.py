@@ -2,16 +2,20 @@
 startup choices and the logging defaults."""
 import asyncio
 import logging
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
 
 from nicegui import ui
 
+import ai_providers
 import ai_settings
+import jmri_info
+from retry_policy import clamp_boot_delay
 import winstart
 from config import APP_DIR, save_config
-from setup_probe import add_firewall_rule, connect_wifi_ssid, probe_all
+from setup_probe import add_firewall_rule, connect_wifi_ssid, probe_all, probe_log_summary
 from ui_pages.common import build_roster_browser_dialog
 
 log = logging.getLogger("totaltraintool")
@@ -49,13 +53,14 @@ def build(app_state):
                 ).classes("text-sm font-semibold")
                 ui.label(
                     "• Direct DCS52 USB (COM Port): Plugs directly into the DCS52 rear USB port (or PR3/PR4). "
-                    "Close JMRI first because Windows allows only one app per COM port.\n"
+                    "Windows allows only one app per COM port, so JMRI must not be using it.\n"
                     "• JMRI LocoNetOverTcp: Connects to JMRI's LocoNetOverTcp Server (default 127.0.0.1:1234) "
-                    "so JMRI and TotalTrainTool can run together.\n"
+                    "so JMRI and TotalTrainTool can run together. Start JMRI first so it can claim the USB port.\n"
                     "• Offline Simulator: Generates synthetic LocoNet traffic for testing without layout hardware."
                 ).classes("text-xs text-slate-300 whitespace-pre-line mb-2")
 
                 l2_discovery_box = ui.column().classes("w-full bg-slate-900 border border-slate-700 rounded p-2 gap-1 mb-2")
+                l2_advice_box = ui.column().classes("w-full gap-1 mb-2")
 
                 l2_mode = ui.radio(
                     {
@@ -93,8 +98,10 @@ def build(app_state):
             # ========================================================== STEP 2: Layer 3
             with ui.step("Layer 3: WiThrottle / LNWI (Optional)"):
                 ui.label(
-                    "Passively monitors a Digitrax LNWI (192.168.7.1:12090) or JMRI WiThrottle server "
-                    "for track power, turnouts, heartbeat latency, and 4-device capacity limits."
+                    "Optional: enter a connection to either the Digitrax LNWI Wi-Fi (192.168.7.1:12090) or a JMRI "
+                    "WiThrottle server (this PC, 127.0.0.1:12090, or another computer). The program only listens, for "
+                    "track power, turnouts, heartbeat latency, and 4-device capacity limits (the capacity limit applies "
+                    "to the LNWI only)."
                 ).classes("text-xs text-slate-300 mb-1")
                 ui.label(
                     "Note: Connecting this PC to an LNWI uses 1 of its 4 Wi-Fi client slots. "
@@ -102,12 +109,14 @@ def build(app_state):
                 ).classes("text-xs text-amber-300 mb-2")
 
                 l3_discovery_box = ui.column().classes("w-full bg-slate-900 border border-slate-700 rounded p-2 gap-1 mb-2")
+                l3_advice_box = ui.column().classes("w-full gap-1 mb-2")
 
                 l3_choice = ui.radio(
                     {
                         "skip": "Skip Layer 3 (Disabled)",
-                        "lnwi": "Monitor Digitrax LNWI (192.168.7.1:12090)",
-                        "custom": "Use Custom WiThrottle Server Address / Port",
+                        "lnwi": "Connect to the Digitrax LNWI Wi-Fi (192.168.7.1:12090)",
+                        "jmri": "Connect to the JMRI WiThrottle server on this PC (127.0.0.1:12090)",
+                        "custom": "Enter a different WiThrottle server address / port",
                     },
                     value="skip",
                 ).classes("w-full")
@@ -137,6 +146,7 @@ def build(app_state):
                         wifi_conn_btn.disable()
                         try:
                             ok, msg = await asyncio.to_thread(connect_wifi_ssid, ssid)
+                            log.info("SETUP Wi-Fi connect request: %s", "sent" if ok else "failed")
                             ui.notify(msg, type="positive" if ok else "warning", timeout=6000)
                             if ok:
                                 await asyncio.sleep(2.0)
@@ -150,6 +160,9 @@ def build(app_state):
                     if l3_choice.value == "lnwi":
                         wt_host_in.value = "192.168.7.1"
                         wt_port_in.value = 12090
+                    elif l3_choice.value == "jmri":
+                        wt_host_in.value = "127.0.0.1"
+                        wt_port_in.value = int((probe_data.get("jmri_wt") or {}).get("port") or 12090)
                     l3_addr_box.set_visibility(l3_choice.value != "skip")
                     lnwi_wifi_box.set_visibility(l3_choice.value == "lnwi")
 
@@ -170,12 +183,13 @@ def build(app_state):
                 ).classes("text-xs text-slate-300 mb-2")
 
                 roster_discovery_box = ui.column().classes("w-full bg-slate-900 border border-slate-700 rounded p-2 gap-1 mb-2")
+                roster_advice_box = ui.column().classes("w-full gap-1 mb-2")
 
                 roster_choice = ui.radio(
                     {
                         "skip": "Skip Roster Setup",
                         "local": "Load from Local JMRI Roster Folder / File",
-                        "web": "Sync from JMRI Web Server (http://127.0.0.1:12080/json/roster)",
+                        "web": "Sync from the JMRI Web Server (read-only)",
                     },
                     value="skip",
                 ).classes("w-full")
@@ -213,7 +227,7 @@ def build(app_state):
 
             # ========================================================== STEP 4: AI assistant (optional)
             with ui.step("AI Assistant (Optional)"):
-                ai = ai_settings.build(cfg, is_local)
+                ai = ai_settings.build(cfg, is_local, on_disable=lambda: stepper.next())
                 with ui.stepper_navigation():
                     ui.button("Back", on_click=stepper.previous).props("flat")
                     ui.button("Skip Step", on_click=lambda: (ai.reset(), stepper.next())).props("flat")
@@ -240,6 +254,17 @@ def build(app_state):
                              "starts normally.").classes("text-xs text-amber-400")
                 boot_sw = ui.switch("Start TotalTrainTool when I sign in to Windows", value=winstart.is_boot_enabled())
                 ui.label("Adds a per-user startup entry; no administrator rights needed.").classes("text-xs text-slate-400")
+                boot_delay_in = ui.number("Start-up delay after Windows sign-in (seconds)",
+                                          value=int(cfg.boot_delay_sec or 0), min=0, max=600, step=5,
+                                          format="%.0f").classes("w-72")
+                boot_delay_in.bind_enabled_from(boot_sw, "value")
+                ui.label("Seconds to wait after you sign in to Windows before TotalTrainTool starts listening. 0 (the default) means "
+                         "no wait. A delay gives JMRI or other programs that also start with Windows time to start first, "
+                         "for example so JMRI can claim the Digitrax USB port. It applies only to starts from Windows "
+                         "sign-in, not when you open the program yourself.").classes("text-xs text-slate-400")
+                ui.label("Press Next to accept the default of 0 (no delay), or enter a number of seconds (0 to 600). "
+                         "If TotalTrainTool starts before JMRI it keeps looking for JMRI's servers for 5 minutes, so a "
+                         "delay is mainly useful when JMRI must claim the USB port first.").classes("text-xs text-slate-400")
                 with ui.stepper_navigation():
                     ui.button("Back", on_click=stepper.previous).props("flat")
                     ui.button("Skip Step", on_click=lambda: (setattr(tray_sw, "value", False),
@@ -309,9 +334,32 @@ def build(app_state):
                     finish_btn = ui.button("Finish & Start Capture", icon="check", color="positive")
 
         # ------------------------------------------------------------------ Probing & Rendering
+        ADVICE_COLOURS = {"ok": "text-emerald-300", "warn": "text-amber-300", "info": "text-slate-300"}
+
+        def _render_advice(res: Dict[str, Any]) -> None:
+            """Advice from what JMRI is set up to do (read from its files) and what answered the port probes."""
+            items = jmri_info.build_advice(res["jmri"], res) if res.get("jmri") is not None else []
+            if items:
+                log.info(jmri_info.advice_log_line(items))
+                if any(x.code == "usb_and_no_servers" for x in items):
+                    log.warning("JMRI SETUP WARNING: JMRI uses the DCS52 over USB with no LocoNetOverTcp or WiThrottle "
+                                "server turned on; JMRI should not run alongside TotalTrainTool this way")
+            for where, box in (("l2", l2_advice_box), ("l3", l3_advice_box), ("roster", roster_advice_box)):
+                box.clear()
+                mine = [a for a in items if a.where == where or (where == "l2" and a.where == "general")]
+                if not mine:
+                    continue
+                with box:
+                    ui.label("JMRI on this PC:").classes("text-xs font-bold text-slate-200")
+                    for a in mine:
+                        ui.label("• " + a.text).classes(f"text-xs {ADVICE_COLOURS.get(a.level, 'text-slate-300')}")
+
         def _apply_probe_results(res: Dict[str, Any]) -> None:
             probe_data.clear()
             probe_data.update(res)
+            log.info(probe_log_summary(res))
+            if res.get("jmri") is not None:
+                log.info(jmri_info.log_summary(res["jmri"]))
 
             # --- Layer 2 discovery UI
             ports = res.get("com_ports", [])
@@ -353,6 +401,8 @@ def build(app_state):
             # Smart default for L2 mode based on verified discovery only
             if jmri_tcp.get("ok"):
                 l2_mode.value = "loconet_over_tcp"
+                jmri_host_in.value = "127.0.0.1"
+                jmri_port_in.value = int(jmri_tcp.get("port") or 1234)
             elif digitrax_ports:
                 l2_mode.value = "direct_usb"
             else:
@@ -370,13 +420,15 @@ def build(app_state):
             l3_discovery_box.clear()
             with l3_discovery_box:
                 ui.label("Discovered WiThrottle Servers & Wi-Fi:").classes("text-xs font-bold text-slate-200")
-                lnwi_c = "text-emerald-300" if lnwi.get("ok") else "text-slate-400"
+                lnwi_c = "text-emerald-300" if lnwi.get("ok") else "text-amber-300" if lnwi.get("listening") else "text-slate-400"
                 ui.label(
-                    f"• 192.168.7.1:12090 (Digitrax LNWI): {'Reachable' if lnwi.get('ok') else 'Not reachable'}"
+                    f"• 192.168.7.1:12090 (Digitrax LNWI Wi-Fi): "
+                    f"{'Found' if lnwi.get('ok') else lnwi.get('msg') or 'Not found'}"
                 ).classes(f"text-xs font-mono {lnwi_c}")
-                wt_c = "text-emerald-300" if jmri_wt.get("ok") else "text-slate-400"
+                wt_c = "text-emerald-300" if jmri_wt.get("ok") else "text-amber-300" if jmri_wt.get("listening") else "text-slate-400"
                 ui.label(
-                    f"• 127.0.0.1:12090 (JMRI WiThrottle): {'Reachable' if jmri_wt.get('ok') else 'Not reachable'}"
+                    f"• 127.0.0.1:12090 (JMRI WiThrottle server on this PC): "
+                    f"{'Found' if jmri_wt.get('ok') else jmri_wt.get('msg') if jmri_wt.get('listening') else 'Not found (start JMRI and its WiThrottle server to use it)'}"
                 ).classes(f"text-xs font-mono {wt_c}")
                 uplink_txt = (
                     "Multiple uplinks detected (Ethernet or 2+ Wi-Fi adapters)."
@@ -407,9 +459,9 @@ def build(app_state):
             if lnwi.get("ok"):
                 l3_choice.value = "lnwi"
             elif jmri_wt.get("ok"):
-                l3_choice.value = "custom"
+                l3_choice.value = "jmri"
                 wt_host_in.value = "127.0.0.1"
-                wt_port_in.value = 12090
+                wt_port_in.value = int(jmri_wt.get("port") or 12090)
             else:
                 l3_choice.value = "skip"
             sync_l3_visibility()
@@ -425,18 +477,26 @@ def build(app_state):
                         ui.label(f"• Local: {rp}").classes("text-xs font-mono text-emerald-300 break-all")
                 else:
                     ui.label("• No local JMRI roster found in default folders.").classes("text-xs text-slate-400")
-                wr_c = "text-emerald-300" if web_r.get("ok") else "text-slate-400"
+                wr_c = ("text-emerald-300" if web_r.get("count") else "text-amber-300") if web_r.get("ok") \
+                    else "text-slate-400"
                 ui.label(
-                    f"• JMRI Web Server (127.0.0.1:12080): {web_r.get('msg', 'Not reachable')}"
+                    f"• JMRI Web Server ({(web_r.get('url') or '').replace('http://', '').split('/')[0] or '127.0.0.1:12080'}): "
+                    f"{web_r.get('msg', 'Not reachable')}"
                 ).classes(f"text-xs font-mono {wr_c}")
 
+            jmri = res.get("jmri")
+            local_is_empty_jmri = bool(
+                jmri and jmri.profile_found and jmri.roster_count == 0 and r_paths
+                and os.path.normcase(os.path.normpath(r_paths[0])) == os.path.normcase(os.path.normpath(jmri.profile_dir)))
+            if web_r.get("ok") and web_r.get("url"):
+                roster_url_in.value = web_r["url"]
             detected_roster_select.options = r_paths
             detected_roster_select.set_visibility(bool(r_paths))
-            if r_paths:
+            if r_paths and not local_is_empty_jmri:
                 detected_roster_select.value = r_paths[0]
                 roster_path_in.value = r_paths[0]
                 roster_choice.value = "local"
-            elif web_r.get("ok"):
+            elif web_r.get("ok") and web_r.get("count"):
                 roster_choice.value = "web"
             else:
                 roster_choice.value = "skip"
@@ -452,6 +512,7 @@ def build(app_state):
                 fw_status_lbl.classes("text-xs font-mono text-amber-300", remove="text-emerald-300 text-slate-300")
                 fw_add_btn.enable()
 
+            _render_advice(res)
             probe_status_lbl.set_text("Discovery complete. Review or override selections below.")
 
         async def run_probes() -> None:
@@ -497,15 +558,18 @@ def build(app_state):
                 new_key = ai.apply()
                 cfg.run_as_tray = bool(tray_sw.value)
                 cfg.run_at_boot = bool(boot_sw.value)
+                cfg.boot_delay_sec = clamp_boot_delay(boot_delay_in.value)
                 if not winstart.set_boot(cfg.run_at_boot) and cfg.run_at_boot:
                     ui.notify("Could not change the Windows startup entry.", type="warning")
 
                 save_config(cfg)
                 log.info("WIZARD finished: l2=%s, l3=%s, roster=%s, tray=%s, start_with_windows=%s, continuous_log=%s, "
-                         "ai_key=%s, ai_model=%s", cfg.l2_mode, "on" if cfg.l3_enabled else "off", roster_choice.value,
-                         "on" if cfg.run_as_tray else "off", "on" if cfg.run_at_boot else "off",
-                         "on" if cfg.continuous_logging else "off", "set" if cfg.gemini_api_key else "none",
-                         cfg.gemini_model or "-")
+                         "ai=%s, ai_keys=%s, ai_primary=%s, ai_backup=%s, boot_delay_s=%d", cfg.l2_mode, "on" if cfg.l3_enabled else "off",
+                         roster_choice.value, "on" if cfg.run_as_tray else "off", "on" if cfg.run_at_boot else "off",
+                         "on" if cfg.continuous_logging else "off", "on" if cfg.ai_enabled else "DISABLED",
+                         "+".join(p for p in ai_providers.providers_with_key(cfg)) or "none",
+                         ai_settings.slot_text(ai_providers.primary(cfg)), ai_settings.slot_text(ai_providers.backup(cfg)),
+                         cfg.boot_delay_sec)
                 app_state.set_continuous_logging(cfg.continuous_logging)
 
                 if roster_choice.value == "web":

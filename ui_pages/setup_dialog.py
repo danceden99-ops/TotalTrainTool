@@ -3,6 +3,7 @@ from nicegui import ui
 
 import ai_settings
 import winstart
+from retry_policy import clamp_boot_delay
 from config import APP_DIR, save_config
 from roster_loader import Roster, autodetect_roster_paths
 from ui_pages import network_panel
@@ -213,6 +214,13 @@ def build(app, on_run_wizard=None):
                 boot_sw = ui.switch("Start TotalTrainTool when I sign in to Windows", value=winstart.is_boot_enabled())
                 ui.label("Off by default. Adds / removes a per-user startup entry; no administrator rights needed.") \
                     .classes("text-xs text-slate-400")
+                boot_delay = ui.number("Start-up delay after Windows sign-in (seconds)",
+                                       value=int(cfg.boot_delay_sec or 0), min=0, max=600, step=5,
+                                       format="%.0f").classes("w-72")
+                ui.label("Seconds to wait after you sign in to Windows before TotalTrainTool starts listening. 0 (the default) means "
+                         "no wait. A delay gives JMRI or other programs that also start with Windows time to start first, "
+                         "for example so JMRI can claim the Digitrax USB port. It applies only to starts from Windows "
+                         "sign-in, not when you open the program yourself.").classes("text-xs text-slate-400")
 
         async def save_and_close() -> None:
             err = ai.validate()
@@ -263,6 +271,7 @@ def build(app, on_run_wizard=None):
 
             cfg.run_as_tray = bool(tray_sw.value)
             cfg.run_at_boot = bool(boot_sw.value)
+            cfg.boot_delay_sec = clamp_boot_delay(boot_delay.value)
             if not winstart.set_boot(cfg.run_at_boot) and cfg.run_at_boot:
                 ui.notify("Could not change the Windows startup entry.", type="warning")
 
@@ -275,6 +284,8 @@ def build(app, on_run_wizard=None):
             app.check_csv_limit(force=True)
             app.start_capture()
             await ai.finish(new_key)
+            if ai.enabled_changed():
+                ui.navigate.reload()                  # the menu is built at page load: show AI Assist on or off
 
         with ui.row().classes("w-full justify-between items-center mt-3"):
             if on_run_wizard:

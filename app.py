@@ -33,7 +33,8 @@ import pwa
 
 from config import APP_DIR, CONFIG_FILE, AppConfig, load_config, save_config
 import housekeeping
-import ai_client
+import ai_providers
+from retry_policy import clamp_boot_delay
 from diagnostics import DiagnosticsEngine
 from loconet_decoder import LocoNetDecoder, PacketEvent
 from log_submitter import init_program_logger, log_program_event
@@ -47,6 +48,7 @@ from transports import (
 )
 from ui_pages import (
     ai_analysis,
+    ai_assist,
     alerts_page,
     housekeeping_page,
     layout_view,
@@ -103,26 +105,36 @@ class SnifferApp:
 
     # ------------------------------------------------------------------ AI model check
     async def check_ai_model(self) -> None:
-        """At start-up, if a Gemini key and model are saved, raise a warning when Google no longer offers the model.
-        Silent when there is no key or no internet."""
-        key, model = (self.cfg.gemini_api_key or "").strip(), (self.cfg.gemini_model or "").strip()
-        if not key or not model:
+        """At start-up, for each saved primary/backup model whose provider has a key, raise a warning when the provider
+        no longer offers the model. Silent when there is no key or no internet."""
+        if not self.cfg.ai_enabled:
+            return
+        slots = [s for s in {ai_providers.primary(self.cfg), ai_providers.backup(self.cfg)} if s]
+        slots = [s for s in slots if ai_providers.key_for(self.cfg, s.provider)]
+        if not slots:
             return
         await asyncio.sleep(8)                           # let capture start first
-        res = await asyncio.to_thread(ai_client.test_key, key)
-        if not res.ok:
-            log.info("AI model check skipped: %s", res.status)
-            return
-        warn = ai_client.check_saved_model(model, res.models)
-        if not warn:
-            log.info("AI model check: saved model %s is still offered (%d models listed)", model, len(res.models))
-        if warn:
-            log.warning("AI %s", warn)
-            self.engine.log.add("warning", "ai", "ai:model", warn)
+        for provider in sorted({s.provider for s in slots}):
+            res = await asyncio.to_thread(ai_providers.test_key, provider, ai_providers.key_for(self.cfg, provider))
+            if not res.ok:
+                log.info("AI model check skipped for %s: %s", provider, res.status)
+                continue
+            for slot in (s for s in slots if s.provider == provider):
+                warn = ai_providers.check_saved_model(provider, slot.model, res.models)
+                if not warn:
+                    log.info("AI model check: saved model %s is still offered (%d models listed)", slot.short(),
+                             len(res.models))
+                else:
+                    log.warning("AI %s", warn)
+                    self.engine.log.add("warning", "ai", f"ai:model:{slot.short()}", warn)
 
     # ------------------------------------------------------------------ roster
     def reload_roster(self) -> None:
-        self.roster.load(self.cfg.jmri_roster_path)
+        n = self.roster.load(self.cfg.jmri_roster_path)
+        if (self.cfg.jmri_roster_path or "").strip():
+            log.info("ROSTER local load: %s (%d locos)", "ok" if n else "no locos found", n)
+        else:
+            log.info("ROSTER local load: no roster path set")
         self.engine.set_roster(self.roster)
         self.version += 1
 
@@ -130,10 +142,16 @@ class SnifferApp:
         try:
             data = await asyncio.to_thread(fetch_json_roster, self.cfg.jmri_json_url)
             n = self.roster.load_json_list(data, self.cfg.jmri_json_url)
+            log.info("ROSTER JMRI web sync: %s (%d locos)", "ok" if n else "reached but no locos", n)
             self.engine.set_roster(self.roster)
             self.version += 1
-            ui.notify(f"Synced {n} locomotives from JMRI web server", type="positive" if n else "warning")
+            if n:
+                ui.notify(f"Synced {n} locomotives from JMRI web server", type="positive")
+            else:
+                ui.notify("The JMRI web server answered, but its roster is empty (0 locomotives). Add "
+                          "locomotives in JMRI, or use a local roster file.", type="warning", timeout=8000)
         except Exception as exc:
+            log.warning("ROSTER JMRI web sync: failed (%s)", type(exc).__name__)
             ui.notify(f"JMRI web server sync failed: {exc}", type="negative")
 
     def name_for(self, address: str) -> str:
@@ -203,6 +221,37 @@ class SnifferApp:
             log.exception("diagnostics error")
 
     # ------------------------------------------------------------------ capture
+    def _notify(self, message: str, kind: str = "info") -> None:
+        """ui.notify needs a browser page; from a background task (boot start, retry give-up) there is none."""
+        try:
+            ui.notify(message, type=kind, timeout=10000 if kind == "warning" else 5000)
+        except Exception:
+            pass
+
+    def _retry_abandoned(self, source: str, message: str) -> None:
+        """A connection was looked for until the retry window ran out: log it and tell the user."""
+        log.warning("%s: %s", source, message)
+        self.engine.log.add("warning", "network", f"retry:{source}", f"{source}: {message}")
+        self._notify(f"{source}: {message}", "warning")
+
+    async def boot_start(self) -> None:
+        """After a start from Windows sign-in: optionally wait (so JMRI or other programs can start first), then
+        start listening if a real source is set up. A start the user made by hand is left alone."""
+        real = self.cfg.l2_mode in ("direct_usb", "loconet_over_tcp") or self.cfg.l3_enabled
+        delay = clamp_boot_delay(self.cfg.boot_delay_sec)
+        if not real:
+            log.info("BOOT start: no Layer 2 or Layer 3 source is set up; capture not started")
+            return
+        if delay:
+            log.info("BOOT start: waiting %d s before starting capture (start-up delay)", delay)
+            self._set_l2_status(f"Waiting {delay} s before starting (start-up delay)")
+            await asyncio.sleep(delay)
+        if self.l2_transport or self.l3_monitor:
+            log.info("BOOT start: capture was already started; nothing to do")
+            return
+        log.info("BOOT start: starting capture")
+        self.start_capture()
+
     def start_capture(self) -> None:
         self.stop_capture()
         loop = asyncio.get_running_loop()
@@ -216,11 +265,13 @@ class SnifferApp:
             self.l2_transport = DirectUSBTransport(
                 port=self.cfg.com_port, baud=int(self.cfg.baud_rate), rtscts=self.cfg.rtscts,
                 on_packet=self._handle_l2_packet, on_status=self._set_l2_status, loop=loop,
+                on_abandon=self._retry_abandoned,
             )
         elif self.cfg.l2_mode == "loconet_over_tcp":
             self.l2_transport = LocoNetOverTcpTransport(
                 host=self.cfg.jmri_tcp_host, port=int(self.cfg.jmri_tcp_port),
                 on_packet=self._handle_l2_packet, on_status=self._set_l2_status,
+                on_abandon=self._retry_abandoned,
             )
         else:
             self.l2_transport = SimulatorTransport(
@@ -234,6 +285,7 @@ class SnifferApp:
             self.l3_monitor = WiThrottlePassiveMonitor(
                 host=self.cfg.withrottle_host, port=int(self.cfg.withrottle_port),
                 on_event=self._handle_l3_event, on_metrics=self._set_l3_metrics,
+                on_abandon=self._retry_abandoned,
             )
             self.l3_monitor.start()
             self.engine.check_capacity()
@@ -241,11 +293,11 @@ class SnifferApp:
             self._set_l3_metrics({**self.l3_metrics, "status": "Disabled (enable in Setup)", "rejected": False})
 
         if self.l2_transport is None:
-            ui.notify("Layer 2 source is DISABLED - open Setup and choose Simulator, USB or TCP.", type="warning")
+            self._notify("Layer 2 source is DISABLED - open Setup and choose Simulator, USB or TCP.", "warning")
         elif self.cfg.l2_mode == "simulator":
-            ui.notify("SIMULATOR running: scripted test traffic, not your layout.", type="warning")
+            self._notify("SIMULATOR running: scripted test traffic, not your layout.", "warning")
         else:
-            ui.notify("Passive capture started", type="positive")
+            self._notify("Passive capture started", "positive")
 
     def stop_capture(self) -> None:
         if self.l2_transport:
@@ -265,6 +317,8 @@ class SnifferApp:
         return "Disabled"
 
     def _set_l2_status(self, status: str) -> None:
+        if status != self.l2_status:
+            log.info("L2 %s status: %s -> %s", self.cfg.l2_mode, self.l2_status, status)
         if status == "Disconnected" and self.cfg.l2_mode == "simulator":
             self.l2_status = "Simulator"
         elif self.cfg.l2_mode not in ("direct_usb", "loconet_over_tcp", "simulator"):
@@ -411,6 +465,8 @@ def api_status():
 async def _startup() -> None:
     app_state.start_background()
     asyncio.create_task(app_state.check_ai_model())
+    if "--boot" in sys.argv:
+        asyncio.create_task(app_state.boot_start())
 
 
 @app.on_shutdown
@@ -423,14 +479,14 @@ ai_analysis.register_routes(app_state)
 NAV = [
     ("OPERATE", False, [("overview", "Overview", "dashboard"), ("locos", "Locos", "train"),
                         ("layout", "Layout", "grid_view"), ("alerts", "Alerts", "notifications")]),
-    ("DIAGNOSE", True, [("network", "WiThrottle", "wifi"), ("stream", "Stream", "list_alt"),
-                           ("ai", "Analysis", "analytics")]),
+    ("DIAGNOSE", True, [("network", "WiThrottle", "wifi"), ("stream", "Messages", "list_alt"),
+                           ("ai", "Analysis", "analytics"), ("aiassist", "AI Assist", "smart_toy")]),
     ("FLEET", True, [("roster", "Roster", "badge")]),
     ("SYSTEM", True, [("housekeeping", "Housekeeping", "cleaning_services")]),
 ]
 BUILDERS = {
     "overview": overview, "locos": locos, "layout": layout_view, "alerts": alerts_page,
-    "network": network, "stream": stream, "ai": ai_analysis, "roster": roster_page,
+    "network": network, "stream": stream, "ai": ai_analysis, "aiassist": ai_assist, "roster": roster_page,
     "housekeeping": housekeeping_page,
 }
 
@@ -507,6 +563,17 @@ def main_page() -> None:
                 ui.button("Setup", on_click=setup.open).props("dense flat color=white no-caps")
             off_banner.set_visibility(False)
 
+    # ------------------------------------------------------------------ AI switched off in Setup
+    with ui.dialog() as ai_off_dialog, ui.card().classes("w-[460px] max-w-full gap-2"):
+        ui.label("AI Assist is turned off").classes("text-base font-semibold")
+        ui.label("AI functions were disabled in Setup, so nothing is ever sent to Google or Groq. To use AI Assist, run "
+                 "the Setup Wizard again and leave 'Disable AI functions' switched off in the AI step.") \
+            .classes("text-sm")
+        with ui.row().classes("w-full justify-end gap-2"):
+            ui.button("Run Setup Wizard", icon="auto_fix_high",
+                      on_click=lambda: (ai_off_dialog.close(), wizard.open())).props("flat no-caps")
+            ui.button("OK", on_click=ai_off_dialog.close).props("color=primary")
+
     # ------------------------------------------------------------------ navigation drawer
     nav_buttons = {}
     group_widgets = []
@@ -521,6 +588,9 @@ def main_page() -> None:
                 nav_buttons[key] = b
                 widgets.append(b)
             group_widgets.append((tech_only, widgets))
+        if not st.cfg.ai_enabled:                      # listed but greyed out; clicking explains how to turn it on
+            nav_buttons["aiassist"].classes(add="opacity-40")
+            nav_buttons["aiassist"].tooltip("AI functions are turned off. Run Setup again to enable them.")
         ui.space()
         ui.button("Submit Logs", icon="upload_file", on_click=submit_logs.open) \
             .props("flat align=left no-caps").classes("w-full text-sky-300")
@@ -549,7 +619,10 @@ def main_page() -> None:
                 refreshers[key] = module.build(st, shell)
 
     def navigate(page: str) -> None:
-        if st.cfg.ui_mode == "operator" and page in ("network", "stream", "ai", "roster", "housekeeping"):
+        if page == "aiassist" and not st.cfg.ai_enabled:
+            ai_off_dialog.open()
+            return
+        if st.cfg.ui_mode == "operator" and page in ("network", "stream", "ai", "aiassist", "roster", "housekeeping"):
             page = "overview"
         shell.page = page
         panels.set_value(page)
@@ -565,7 +638,7 @@ def main_page() -> None:
             for w in widgets:
                 w.set_visibility(technician or not tech_only)
         more_btn.set_visibility(technician)
-        if not technician and shell.page in ("network", "stream", "ai", "roster", "housekeeping"):
+        if not technician and shell.page in ("network", "stream", "ai", "aiassist", "roster", "housekeeping"):
             navigate("overview")
 
     def set_mode(technician: bool) -> None:

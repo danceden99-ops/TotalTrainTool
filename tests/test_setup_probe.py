@@ -168,5 +168,104 @@ class SetupProbeTests(unittest.TestCase):
         self.assertTrue(any(c[0] == "powershell" and "-Verb RunAs" in " ".join(c) for c in calls))
 
 
+def _serve_once(payload: bytes, hold: float = 0.0):
+    """Tiny one-shot TCP server on a free port. Sends payload (if any) on connect, then waits `hold` seconds."""
+    import threading
+    import time
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+
+    def run() -> None:
+        try:
+            conn, _ = srv.accept()
+            if payload:
+                conn.sendall(payload)
+            time.sleep(hold)
+            conn.close()
+        except Exception:
+            pass
+        finally:
+            srv.close()
+
+    threading.Thread(target=run, daemon=True).start()
+    return srv.getsockname()[1]
+
+
+class WiThrottleProbeTests(unittest.TestCase):
+    def test_classify_banner(self) -> None:
+        self.assertTrue(setup_probe.classify_withrottle_banner(["VN2.0", "HTJMRI"]))
+        self.assertTrue(setup_probe.classify_withrottle_banner(["", "*10"]))
+        self.assertFalse(setup_probe.classify_withrottle_banner(["HTTP/1.1 400 Bad Request"]))
+        self.assertFalse(setup_probe.classify_withrottle_banner(["SSH-2.0-OpenSSH"]))
+        self.assertFalse(setup_probe.classify_withrottle_banner(["HTTP/1.0 200 OK"]))
+        self.assertFalse(setup_probe.classify_withrottle_banner(["VERSION 1"]))
+        self.assertFalse(setup_probe.classify_withrottle_banner([]))
+
+    def test_verified_withrottle_server(self) -> None:
+        port = _serve_once(b"VN2.0\r\nHTJMRI\r\n*10\r\n", hold=0.5)
+        r = setup_probe.probe_withrottle("127.0.0.1", port, banner_wait=1.0)
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["listening"])
+
+    def test_other_service_is_not_verified(self) -> None:
+        port = _serve_once(b"SSH-2.0-OpenSSH_9.0\r\n", hold=0.5)
+        r = setup_probe.probe_withrottle("127.0.0.1", port, banner_wait=1.0)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["listening"])
+
+    def test_silent_listener_is_not_verified(self) -> None:
+        port = _serve_once(b"", hold=1.0)
+        r = setup_probe.probe_withrottle("127.0.0.1", port, banner_wait=0.3)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["listening"])
+        self.assertIn("no WiThrottle greeting", r["msg"])
+
+    def test_closed_at_once_mentions_limit(self) -> None:
+        port = _serve_once(b"", hold=0.0)
+        r = setup_probe.probe_withrottle("127.0.0.1", port, banner_wait=1.0)
+        self.assertFalse(r["ok"])
+        self.assertTrue(r["listening"])
+        self.assertIn("4-device limit", r["msg"])
+
+    def test_nothing_listening(self) -> None:
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()
+        r = setup_probe.probe_withrottle("127.0.0.1", port, connect_timeout=0.3)
+        self.assertEqual((r["ok"], r["listening"]), (False, False))
+
+    def test_empty_web_roster_is_flagged(self) -> None:
+        with patch.object(setup_probe, "fetch_json_roster", return_value=[]):
+            ok, count, msg = setup_probe.probe_jmri_web_roster()
+        self.assertEqual((ok, count), (True, 0))
+        self.assertIn("EMPTY", msg)
+        with patch.object(setup_probe, "fetch_json_roster", return_value=[{}, {}]):
+            ok, count, msg = setup_probe.probe_jmri_web_roster()
+        self.assertEqual((ok, count, msg), (True, 2, "Reachable (2 locos)"))
+
+    def test_log_summary_web_states(self) -> None:
+        base = {"com_ports": [], "roster_paths": []}
+        self.assertIn("jmri_web=reachable-empty", setup_probe.probe_log_summary({**base, "web_roster": {"ok": True, "count": 0}}))
+        self.assertIn("jmri_web=reachable ", setup_probe.probe_log_summary({**base, "web_roster": {"ok": True, "count": 3}}))
+        self.assertIn("jmri_web=not-found", setup_probe.probe_log_summary({**base, "web_roster": {"ok": False}}))
+
+    def test_log_summary_is_privacy_safe(self) -> None:
+        res = {
+            "com_ports": [{"device": "COM5", "is_digitrax": True, "accessible": True}],
+            "jmri_tcp": {"ok": False}, "lnwi": {"ok": False, "listening": False},
+            "jmri_wt": {"ok": True, "listening": True},
+            "roster_paths": [r"C:\\Users\\someone\\JMRI"], "web_roster": {"ok": False, "msg": "http://secret"},
+            "wifi": {"ssids": ["HomeWiFi"], "current_ssid": "HomeWiFi"}, "firewall_8080": True,
+        }
+        line = setup_probe.probe_log_summary(res)
+        for text in ("COM5", "someone", "HomeWiFi", "secret"):
+            self.assertNotIn(text, line)
+        self.assertIn("jmri_withrottle=verified", line)
+        self.assertIn("lnwi=not-found", line)
+        self.assertIn("local_files=1", line)
+
+
 if __name__ == "__main__":
     unittest.main()

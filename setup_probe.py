@@ -6,6 +6,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
+import jmri_info
 from roster_loader import autodetect_roster_paths, fetch_json_roster
 
 ROSTER_FILE_EXTS = {".xml", ".roster", ".zip", ".csv", ".json"}
@@ -23,6 +24,51 @@ def probe_tcp(host: str, port: int, timeout: float = 0.8) -> Tuple[bool, str]:
             return True, "Reachable"
     except Exception as exc:
         return False, str(exc)
+
+
+# A WiThrottle server (JMRI or LNWI) speaks first. Its opening lines start with these codes: VN protocol version,
+# HT server type, RL roster list, PPA track power, PTT/PTL turnout and route lists, PW web port, * heartbeat.
+WITHROTTLE_OPENER = re.compile(r"^(?:VN\d|HT(?!TP)\S|RL\d|PPA[012]|PTT|PTL|PW\d|\*\d)")
+
+
+def classify_withrottle_banner(lines: List[str]) -> bool:
+    """True if the first line the server sent looks like a WiThrottle opening line."""
+    for line in lines:
+        text = (line or "").strip()
+        if text:
+            return bool(WITHROTTLE_OPENER.match(text))
+    return False
+
+
+def probe_withrottle(host: str, port: int = 12090, connect_timeout: float = 0.8, banner_wait: float = 1.5) -> Dict[str, Any]:
+    """Passively connect and listen for the WiThrottle greeting. Nothing is ever sent.
+
+    Returns {"ok": a WiThrottle greeting was received, "listening": something accepted the connection, "msg": text}.
+    A plain port 12090 listener that is not WiThrottle (or a server that sends nothing) is reported as not verified.
+    """
+    try:
+        sock = socket.create_connection((host, int(port)), timeout=connect_timeout)
+    except Exception:
+        return {"ok": False, "listening": False, "msg": "Not listening"}
+    with sock:
+        sock.settimeout(banner_wait)
+        data = b""
+        try:
+            data = sock.recv(512)
+        except socket.timeout:
+            return {"ok": False, "listening": True,
+                    "msg": "Port open, but no WiThrottle greeting was received (another program may be using it)"}
+        except OSError:
+            data = b""
+    if not data:
+        return {"ok": False, "listening": True,
+                "msg": "Port open, but the server closed the connection at once (an LNWI already at its "
+                       "4-device limit does this)"}
+    lines = data.decode("ascii", errors="ignore").splitlines()
+    if classify_withrottle_banner(lines):
+        first = next((l.strip() for l in lines if l.strip()), "")
+        return {"ok": True, "listening": True, "msg": f"Verified WiThrottle server ({first[:24]})"}
+    return {"ok": False, "listening": True, "msg": "Port open, but the reply is not a WiThrottle greeting"}
 
 
 def probe_loconet_over_tcp(host: str = "127.0.0.1", port: int = 1234, timeout: float = 0.8) -> Tuple[bool, str]:
@@ -114,6 +160,9 @@ def probe_jmri_web_roster(url: str = "http://127.0.0.1:12080/json/roster", timeo
     try:
         data = fetch_json_roster(url, timeout=timeout)
         count = len(data) if isinstance(data, list) else 0
+        if count == 0:
+            return True, 0, ("Reachable, but its roster is EMPTY (0 locos). Add locomotives in JMRI "
+                             "(or use a local roster file) before syncing")
         return True, count, f"Reachable ({count} locos)"
     except Exception as exc:
         return False, 0, str(exc)
@@ -266,29 +315,54 @@ def add_firewall_rule(port: int = 8080, rule_name: str = FIREWALL_RULE_NAME, tim
 def probe_all() -> Dict[str, Any]:
     """Run all passive Layer 2, Layer 3, and Roster probes."""
     com_ports = probe_com_ports(check_open=True)
-    jmri_tcp_ok, jmri_tcp_msg = probe_loconet_over_tcp("127.0.0.1", 1234)
-    lnwi_ok, lnwi_msg = probe_tcp("192.168.7.1", 12090)
-    jmri_wt_ok, jmri_wt_msg = probe_tcp("127.0.0.1", 12090)
+    jmri = jmri_info.scan()                       # read-only look at an installed JMRI; its ports are probed below
+    p_l2, p_wt, p_web = jmri.ports["loconet_tcp"], jmri.ports["withrottle"], jmri.ports["web"]
+    jmri_tcp_ok, jmri_tcp_msg = probe_loconet_over_tcp("127.0.0.1", p_l2)
+    lnwi = probe_withrottle("192.168.7.1", 12090)
+    jmri_wt = probe_withrottle("127.0.0.1", p_wt)
     roster_paths = autodetect_roster_paths()
-    web_roster_ok, web_roster_count, web_roster_msg = probe_jmri_web_roster()
+    web_url = f"http://127.0.0.1:{p_web}/json/roster"
+    web_roster_ok, web_roster_count, web_roster_msg = probe_jmri_web_roster(web_url)
     wifi_info = probe_wifi_networks()
     fw_exists = check_firewall_rule_exists()
 
     return {
         "com_ports": com_ports,
-        "jmri_tcp": {"host": "127.0.0.1", "port": 1234, "ok": jmri_tcp_ok, "msg": jmri_tcp_msg},
-        "lnwi": {"host": "192.168.7.1", "port": 12090, "ok": lnwi_ok, "msg": lnwi_msg},
-        "jmri_wt": {"host": "127.0.0.1", "port": 12090, "ok": jmri_wt_ok, "msg": jmri_wt_msg},
+        "jmri_tcp": {"host": "127.0.0.1", "port": p_l2, "ok": jmri_tcp_ok, "msg": jmri_tcp_msg},
+        "lnwi": {"host": "192.168.7.1", "port": 12090, **lnwi},
+        "jmri_wt": {"host": "127.0.0.1", "port": p_wt, **jmri_wt},
         "wifi": wifi_info,
         "firewall_8080": fw_exists,
         "roster_paths": roster_paths,
+        "jmri": jmri,
         "web_roster": {
-            "url": "http://127.0.0.1:12080/json/roster",
+            "url": web_url,
             "ok": web_roster_ok,
             "count": web_roster_count,
             "msg": web_roster_msg,
         },
     }
+
+
+def _state(d: Dict[str, Any]) -> str:
+    d = d or {}
+    return "verified" if d.get("ok") else "port-open-not-verified" if d.get("listening") else "not-found"
+
+
+def probe_log_summary(res: Dict[str, Any]) -> str:
+    """One privacy-safe line for the program log: what the setup scan found. Counts and status words only: no
+    Wi-Fi names, folder paths, COM port names or error text."""
+    ports = res.get("com_ports", []) or []
+    digitrax = [p for p in ports if p.get("is_digitrax")]
+    digitrax_free = [p for p in digitrax if p.get("accessible")]
+    web = res.get("web_roster", {}) or {}
+    return ("SETUP SCAN: layer2 com_ports=%d digitrax=%d digitrax_available=%d jmri_loconet_tcp=%s | "
+            "layer3 lnwi=%s jmri_withrottle=%s | roster local_files=%d jmri_web=%s | firewall_8080=%s"
+            % (len(ports), len(digitrax), len(digitrax_free),
+               "verified" if (res.get("jmri_tcp") or {}).get("ok") else "not-found",
+               _state(res.get("lnwi")), _state(res.get("jmri_wt")),
+               len(res.get("roster_paths", []) or []), ("reachable" if web.get("count") else "reachable-empty") if web.get("ok") else "not-found",
+               "present" if res.get("firewall_8080") else "missing"))
 
 
 def list_directory_entries(path_str: str) -> Tuple[Path, List[Dict[str, Any]]]:

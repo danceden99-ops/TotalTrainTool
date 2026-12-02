@@ -67,7 +67,8 @@ class Shell:
         self.version = 0                    # bumps whenever selection / focus changes
         self.page = "overview"
         self.focus_alert_id = 0
-        self.ai_question = ""               # set by the Stream page shortcut; read by the Analysis page
+        self.ai_question = ""               # set by the Messages shortcut; read by the AI Assist page
+        self.analysis_shared = None         # what the Analysis page last analyzed; AI Assist starts from it
         self.sound_enabled = bool(app_state.cfg.alert_sound_enabled)
         self._navigate: Callable[[str], None] = lambda page: None
 

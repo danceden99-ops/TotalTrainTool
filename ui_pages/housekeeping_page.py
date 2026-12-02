@@ -27,7 +27,7 @@ def build(app, shell):
             folder_lbl = ui.label("").classes("text-xs text-slate-400 break-all whitespace-pre-wrap select-all")
             with ui.row().classes("gap-2 items-center flex-wrap"):
                 for text, sub in (("Open log folder", ""), ("Open prompt copies", "ai_prompts"),
-                                  ("Open reports", "ai_reports")):
+                                  ("Open reports", "ai_reports"), ("Open chat transcripts", "ai_transcripts")):
                     b = ui.button(text, icon="folder_open", on_click=lambda s=sub: open_here(s)).props("dense outline")
                     if not is_local:
                         b.props("disable")
@@ -38,7 +38,7 @@ def build(app, shell):
             usage_lbl = ui.label("").classes("text-sm")
             bar = ui.linear_progress(value=0, show_value=False).props("size=10px")
             ui.label("Counts dcc_stream, dcc_alertlog and dcc_alerts CSV files. Change the limit in Setup > Logging. "
-                     "Also lists saved Gemini prompt copies and analysis reports (ai_prompts, ai_reports), which do not count "
+                     "Also lists saved Gemini prompt copies, analysis reports and chat transcripts (ai_prompts, ai_reports, ai_transcripts), which do not count "
                      "toward the limit. Nothing is deleted without your approval.").classes("text-xs text-slate-500")
 
         table = ui.table(
