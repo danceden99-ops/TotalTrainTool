@@ -522,8 +522,12 @@ def main_page() -> None:
                         focus_lbl = ui.label("").classes("text-xs text-sky-100")
                         ui.button(icon="close", on_click=shell.clear_selection).props("flat dense round size=xs")
                     focus_row.set_visibility(False)
+                    with ui.button(icon="touch_app", on_click=lambda: ui.run_javascript("ttToggleTouch()")) \
+                            .props("flat dense round").classes("tt-touchbtn"):
+                        ui.tooltip("Touch-friendly mode on/off (bigger buttons and fields). "
+                                   "On by itself for iPhone and iPad; switch it on here for a 2-in-1 PC in tablet mode.")
                     with ui.button(icon="devices").props("flat dense round"):
-                        ui.tooltip("Layout: Auto / Compact / Full (remembered on this device)")
+                        ui.tooltip("Layout (Auto / Compact / Full) and Touch-friendly mode (remembered on this device)")
                         with ui.menu():
                             ui.menu_item("Layout: Auto (by screen width)",
                                          lambda: ui.run_javascript("ttSetLayout('auto')"))
@@ -531,6 +535,13 @@ def main_page() -> None:
                                          lambda: ui.run_javascript("ttSetLayout('on')"))
                             ui.menu_item("Layout: Always full",
                                          lambda: ui.run_javascript("ttSetLayout('off')"))
+                            ui.separator()
+                            ui.menu_item("Touch-friendly: Auto (on for iPhone/iPad only)",
+                                         lambda: ui.run_javascript("ttSetTouch('auto')"))
+                            ui.menu_item("Touch-friendly: Always on",
+                                         lambda: ui.run_javascript("ttSetTouch('on')"))
+                            ui.menu_item("Touch-friendly: Off",
+                                         lambda: ui.run_javascript("ttSetTouch('off')"))
                     sound_btn = ui.button(icon="volume_off", on_click=lambda: toggle_sound()).props("flat dense round")
                     with ui.button(icon="notifications", on_click=lambda: shell.navigate("alerts")).props("flat dense round"):
                         bell_badge = ui.badge("0", color="grey").props("floating")

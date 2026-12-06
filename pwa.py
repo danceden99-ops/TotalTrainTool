@@ -130,6 +130,27 @@ HEAD_HTML = """
   .tt-compact .tt-card { width: 100% !important; min-width: 0 !important; }
   .tt-compact .tt-iconbtn .block { display: none; }
   .tt-footer .q-btn { font-size: 10px; min-height: 48px; }
+  /* Touch-friendly mode: <html class="tt-touch"> (automatic on iPhone/iPad, manual switch on a 2-in-1 PC). */
+  .tt-touch .q-btn { min-height: 44px; min-width: 44px; }
+  .tt-touch .q-btn--dense.q-btn--round, .tt-touch .q-btn--round { min-width: 44px; min-height: 44px; }
+  .tt-touch .q-btn--dense:not(.q-btn--round) { padding: 6px 12px; }
+  .tt-touch .q-tab { min-height: 48px; }
+  .tt-touch .q-item { min-height: 48px; }
+  .tt-touch .q-field--dense .q-field__control, .tt-touch .q-field--dense .q-field__marginal { min-height: 44px; height: auto; }
+  .tt-touch .q-field__native, .tt-touch .q-field__input, .tt-touch textarea { font-size: 16px !important; }
+  .tt-touch .q-checkbox__inner, .tt-touch .q-radio__inner { font-size: 36px; }
+  .tt-touch .q-toggle__inner { font-size: 44px; }
+  .tt-touch .q-checkbox, .tt-touch .q-radio, .tt-touch .q-toggle { min-height: 44px; }
+  .tt-touch .q-table tbody td { height: 44px; }
+  .tt-touch .q-table--dense .q-table__bottom { min-height: 48px; }
+  .tt-touch .q-slider { min-height: 44px; }
+  .tt-touch .q-badge { padding: 4px 8px; }
+  .tt-touch .q-dialog__inner--minimized > div { max-width: 96vw !important; }
+  .tt-touch .q-dialog__inner > .q-card { max-width: 96vw; }
+  .tt-touch .q-stepper__nav .q-btn { min-width: 96px; }
+  .tt-touch .q-btn, .tt-touch .q-item, .tt-touch .q-tab { -webkit-user-select: none; user-select: none; }
+  .tt-touch .q-table__middle, .tt-touch .scroll { -webkit-overflow-scrolling: touch; }
+  .tt-touch .tt-touchbtn { color: #38bdf8 !important; background: rgba(56,189,248,.18) !important; }
 </style>
 <script>
 (function () {
@@ -141,6 +162,24 @@ HEAD_HTML = """
     document.documentElement.classList.toggle('tt-compact', compact);
     window.ttCompact = compact;
   }
+  /* Touch-friendly mode. Auto = on for iPhone/iPad (iPadOS reports itself as a Mac with touch points);
+     a Windows 2-in-1 stays off until switched on by hand. Saved per browser/device. */
+  var TKEY = 'ttt_touch';
+  function isIos() {
+    var ua = navigator.userAgent || '';
+    return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+  }
+  function touchMode() { try { return localStorage.getItem(TKEY) || 'auto'; } catch (e) { return 'auto'; } }
+  function applyTouch() {
+    var m = touchMode();
+    var on = m === 'on' || (m === 'auto' && isIos());
+    document.documentElement.classList.toggle('tt-touch', on);
+    window.ttTouch = on;
+  }
+  window.ttGetTouch = touchMode;
+  window.ttSetTouch = function (m) { try { localStorage.setItem(TKEY, m); } catch (e) {} applyTouch(); };
+  window.ttToggleTouch = function () { window.ttSetTouch(window.ttTouch ? 'off' : 'on'); return window.ttTouch; };
+  applyTouch();
   window.ttGetLayout = mode;
   window.ttSetLayout = function (m) { try { localStorage.setItem(KEY, m); } catch (e) {} apply(); };
   apply();

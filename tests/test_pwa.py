@@ -57,7 +57,7 @@ class PwaTests(unittest.TestCase):
     def test_head_html_has_the_ios_essentials(self):
         h = pwa.HEAD_HTML
         for needle in ("apple-mobile-web-app-capable", "apple-touch-icon", "rel=\"manifest\"", "viewport-fit=cover",
-                       "tt-compact", "ttSetLayout", "ttGetLayout", "AudioContext", "env(safe-area-inset"):
+                       "tt-compact", "ttSetLayout", "ttGetLayout", "tt-touch", "ttSetTouch", "ttToggleTouch", "maxTouchPoints", "AudioContext", "env(safe-area-inset"):
             self.assertIn(needle, h)
 
     def test_routes_registered(self):

@@ -476,7 +476,9 @@ def build(app, shell):
             question = ui.input("Your question (mention a loco address, slot or turnout number to focus on it)") \
                 .props("outlined dense clearable").classes("w-full")
             question.on("blur", render_prompt)
-            question.on("keydown.enter", render_prompt)
+            # Enter sends on a keyboard; in touch mode it is ignored (an accidental tap on the on-screen keyboard).
+            question.on("keydown.enter", render_prompt,
+                        js_handler="(e) => { if (!window.ttTouch) emit(e); }")
             with ui.row().classes("items-center gap-3"):
                 rows_in = ui.number("Event rows in prompt", value=int(cfg.ai_max_rows or 150), min=20, max=400,
                                     format="%.0f", on_change=persist_rows).props("dense outlined").classes("w-44")
