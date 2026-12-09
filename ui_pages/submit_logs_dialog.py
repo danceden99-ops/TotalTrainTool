@@ -5,11 +5,12 @@ from types import SimpleNamespace
 
 from nicegui import ui
 
-from config import CONFIG_FILE
+from config import APP_DIR, CONFIG_FILE
 from log_submitter import (
     build_submission_zip,
     check_connectivity,
     find_recent_capture_and_log_files,
+    init_program_logger,
     log_program_event,
     provider_zip_limit,
     submit_logs,
@@ -36,15 +37,30 @@ def build(app_state):
             cancel_btn = ui.button("Cancel", on_click=dialog.close).props("flat")
             send_btn = ui.button("Submit Logs", icon="send", color="primary")
 
+        def _collect_files():
+            log_dir = app_state._log_dir()
+            init_program_logger(log_dir)
+            found = list(find_recent_capture_and_log_files(log_dir))
+            seen = {p.resolve() for p in found}
+            for fallback_dir in (APP_DIR / "logs", APP_DIR):
+                for p in find_recent_capture_and_log_files(fallback_dir):
+                    if fallback_dir == APP_DIR and p.suffix.lower() != ".log":
+                        continue
+                    rp = p.resolve()
+                    if rp not in seen:
+                        seen.add(rp)
+                        found.append(p)
+            return found
+
         def open_dialog() -> None:
             try:
                 app_state.stream_logger.flush()
             except Exception:
                 pass
-            files = find_recent_capture_and_log_files(app_state._log_dir())
+            files = _collect_files()
             if not files:
                 ui.notify(
-                    "No capture or log files found. Capture or export logs before submitting.",
+                    f"No capture or log files found in {app_state._log_dir()}. Capture or export logs before submitting.",
                     type="warning",
                 )
                 return
@@ -77,11 +93,11 @@ def build(app_state):
                 app_state.err_count,
                 log_dir=app_state._log_dir(),
             )
-            files = find_recent_capture_and_log_files(app_state._log_dir())
+            files = _collect_files()
             if not files:
                 dialog.close()
                 ui.notify(
-                    "No capture or log files found. Capture or export logs before submitting.",
+                    f"No capture or log files found in {app_state._log_dir()}. Capture or export logs before submitting.",
                     type="warning",
                 )
                 return
