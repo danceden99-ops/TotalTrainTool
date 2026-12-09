@@ -116,8 +116,10 @@ class UpdaterTests(unittest.TestCase):
             self.assertTrue(bat_path.exists())
             script = bat_path.read_text(encoding="utf-8")
             self.assertIn("set PID=12345", script)
+            self.assertIn("ping -n 2 127.0.0.1", script)
+            self.assertIn(":moveloop", script)
             self.assertIn("move /Y", script)
-            self.assertIn('start ""', script)
+            self.assertIn('start "" /D', script)
             bat_path.unlink(missing_ok=True)
 
 

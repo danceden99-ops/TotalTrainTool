@@ -137,29 +137,36 @@ def download_release_exe(
 
 def build_restart_batch_script(new_exe: Path, current_exe: Path, pid: int) -> str:
     """Return a Windows batch script that waits for pid, replaces current_exe, and relaunches it."""
+    app_dir = current_exe.parent
     return (
         "@echo off\r\n"
         "setlocal\r\n"
         f"set PID={int(pid)}\r\n"
         f'set NEW_EXE="{new_exe}"\r\n'
         f'set CUR_EXE="{current_exe}"\r\n'
+        f'set APP_DIR="{app_dir}"\r\n'
         "set /a TRIES=0\r\n"
         ":waitloop\r\n"
         'tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL\r\n'
         "if not errorlevel 1 (\r\n"
         "    set /a TRIES+=1\r\n"
         "    if %TRIES% LSS 30 (\r\n"
-        "        timeout /t 1 /nobreak >NUL\r\n"
+        "        ping -n 2 127.0.0.1 >NUL\r\n"
         "        goto waitloop\r\n"
         "    )\r\n"
         ")\r\n"
-        "move /Y %NEW_EXE% %CUR_EXE% >NUL\r\n"
+        "set /a MTRIES=0\r\n"
+        ":moveloop\r\n"
+        "move /Y %NEW_EXE% %CUR_EXE% >NUL 2>&1\r\n"
         "if errorlevel 1 (\r\n"
-        "    echo Failed to update %CUR_EXE%.\r\n"
-        "    pause\r\n"
+        "    set /a MTRIES+=1\r\n"
+        "    if %MTRIES% LSS 30 (\r\n"
+        "        ping -n 2 127.0.0.1 >NUL\r\n"
+        "        goto moveloop\r\n"
+        "    )\r\n"
         "    exit /b 1\r\n"
         ")\r\n"
-        'start "" %CUR_EXE%\r\n'
+        'start "" /D %APP_DIR% %CUR_EXE%\r\n'
         'del "%~f0" >NUL 2>&1\r\n'
     )
 
@@ -181,9 +188,8 @@ def launch_self_update_and_restart(
     bat_path.write_text(script, encoding="utf-8")
 
     flags = (
-        getattr(subprocess, "DETACHED_PROCESS", 0)
+        getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        | getattr(subprocess, "CREATE_NO_WINDOW", 0)
     )
     subprocess.Popen(
         ["cmd.exe", "/c", str(bat_path)],
