@@ -60,6 +60,7 @@ from ui_pages import (
     setup_wizard,
     stream,
     submit_logs_dialog,
+    update_dialog,
 )
 from ui_pages.common import SEV_BADGE, SEV_RANK, Shell
 from version import __version__
@@ -500,6 +501,7 @@ def main_page() -> None:
     wizard = setup_wizard.build(st)
     setup = setup_dialog.build(st, on_run_wizard=wizard.open)
     submit_logs = submit_logs_dialog.build(st)
+    updater_dlg = update_dialog.build(st)
     elog = st.engine.log
     sound_seen = [elog.sound_version]          # don't replay old alerts when a page is opened
 
@@ -510,7 +512,10 @@ def main_page() -> None:
                 with ui.row().classes("items-center gap-2 no-wrap"):
                     ui.button(icon="menu", on_click=lambda: drawer.toggle()).props("flat dense round")
                     ui.label("TotalTrainTool").classes("text-lg font-bold text-white")
-                    ui.badge(f"v{__version__}", color="grey-8").classes("text-xs tt-hide-compact")
+                    with ui.badge(f"v{__version__}", color="grey-8") \
+                            .classes("text-xs tt-hide-compact cursor-pointer") \
+                            .on("click", updater_dlg.open):
+                        ui.tooltip("Click to check for updates on GitHub")
                     ui.badge("PASSIVE / READ-ONLY", color="green").classes("font-mono text-xs gt-xs tt-hide-compact")
                     l2_badge = ui.badge("L2: Disconnected", color="grey").classes("gt-xs")
                     l3_badge = ui.badge("L3: Off", color="grey").classes("gt-sm tt-hide-compact")
@@ -603,6 +608,8 @@ def main_page() -> None:
             nav_buttons["aiassist"].classes(add="opacity-40")
             nav_buttons["aiassist"].tooltip("AI functions are turned off. Run Setup again to enable them.")
         ui.space()
+        ui.button("Check for Updates", icon="system_update", on_click=updater_dlg.open) \
+            .props("flat align=left no-caps").classes("w-full text-emerald-300")
         ui.button("Submit Logs", icon="upload_file", on_click=submit_logs.open) \
             .props("flat align=left no-caps").classes("w-full text-sky-300")
         tech_switch = ui.switch("Technician view", value=st.cfg.ui_mode == "technician",
