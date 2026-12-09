@@ -49,3 +49,4 @@ jobs:
             dist/TotalTrainTool.zip
             doc/TotalTrainTool End-User Testing & Data Collection Guide.pdf
             doc/JMRI DecoderPro Setup Guide for TotalTrainTool.pdf
+            doc/Windows USB setup recommendations for program stability.pdf
