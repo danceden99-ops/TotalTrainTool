@@ -257,6 +257,35 @@ python replay_capture.py "path\to\dcc_session_XXXX.csv" --roster "path\to\roster
 
 ---
 
+## Installation, Program Folder & Updates
+
+### 1. Manual install from GitHub (`TotalTrainTool.zip`)
+1. Open the GitHub **Releases** page: [github.com/danceden99-ops/TotalTrainTool/releases](https://github.com/danceden99-ops/TotalTrainTool/releases).
+2. Download **`TotalTrainTool.zip`** from the latest release.
+3. Extract **all** contents of `TotalTrainTool.zip` into a folder on your PC (for example `C:\TotalTrainTool\`). Avoid placing it inside a cloud-synced folder (such as Google Drive or OneDrive) so continuous log writes do not trigger constant cloud re-uploads.
+4. Double-click **`TotalTrainTool.exe`** to start the app.
+
+> **Manual upgrade:** Extract the new `TotalTrainTool.zip` into your existing program folder and allow it to replace `TotalTrainTool.exe` and `_internal\`. Your `sniffer_config.json` and `logs\` folder are not overwritten by the zip and are kept intact.
+
+### 2. In-program update (available starting in `v3.1.8`)
+1. Ensure the PC has an active internet connection (if you are connected only to the LNWI Wi-Fi, switch back to your regular network first).
+2. In the left navigation rail under **SYSTEM**, click **Check for Updates** (your current version is shown in the badge next to **TotalTrainTool** in the top bar).
+3. Select the release you want to install and start the update.
+4. TotalTrainTool downloads `TotalTrainTool.zip` into the program folder, replaces `TotalTrainTool.exe` and `_internal\` in place while preserving your existing `sniffer_config.json` and `logs\`, and automatically restarts the updated version.
+*(Note: in-program updates apply when running the packaged `TotalTrainTool.exe` release; if you run from Python source, use `git pull` instead.)*
+
+### 3. Running program directory structure
+When you extract `TotalTrainTool.zip` and run `TotalTrainTool.exe`, your program folder contains:
+
+| File / Folder | Purpose |
+| :--- | :--- |
+| `TotalTrainTool.exe` | Main application executable. |
+| `_internal\` | **PyInstaller runtime directory.** Holds the embedded Python interpreter, NiceGUI web framework, supporting libraries, and runtime assets required by `TotalTrainTool.exe`. **Keep `_internal\` in the same folder as `TotalTrainTool.exe`**—do not delete or move it. Packaging as a folder (`--onedir`) with `_internal\` instead of a single self-extracting `.exe` avoids the packer stub that commonly triggers Windows Defender false positives and lets the app start faster. |
+| `sniffer_config.json` | Your saved configuration (Layer 2/3 settings, logging options, roster path, AI keys/models). Created next to `TotalTrainTool.exe` (or next to `app.py` when running from source) when you finish the Setup Wizard or save Setup. |
+| `logs\` | Default log and capture folder (`log_dir` in **Setup → Logging**, created on first use). Contains: <br>• `totaltraintool.log` (and rotated backups `.1`, `.2`) — runtime program log <br>• `updater.log` — written during an in-program update <br>• `.csv` / `.json` captures & exports (`dcc_stream_YYYYMMDD.csv`, `dcc_alertlog_YYYYMMDD.csv`, `dcc_session_*.csv/.json`, `dcc_alerts_*.csv`) <br>• `ai_prompts\`, `ai_reports\`, `ai_transcripts\` — locally saved AI prompts, Word reports, and chat transcripts |
+
+---
+
 ## Additional Software Required & Windows Installation Commands
 
 ### 1. Operating system and browser
