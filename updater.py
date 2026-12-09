@@ -214,12 +214,12 @@ def build_restart_batch_script(
         "@echo off",
         "setlocal",
         f"set PID={int(pid)}",
-        f'set NEW_SRC="{new_source}"',
-        f'set CUR_EXE="{current_exe}"',
-        f'set APP_DIR="{app_dir}"',
-        f'set LOG_FILE="{upd_log}"',
-        f'if not exist "{upd_log.parent}" mkdir "{upd_log.parent}" >NUL 2>&1',
-        'echo [%DATE% %TIME%] Updater started: PID=%PID% SRC=%NEW_SRC% CUR=%CUR_EXE% >> %LOG_FILE%',
+        f'set "NEW_SRC={new_source}"',
+        f'set "CUR_EXE={current_exe}"',
+        f'set "APP_DIR={app_dir}"',
+        f'set "LOG_FILE={upd_log}"',
+        'if not exist "%LOG_FILE%\\.." mkdir "%LOG_FILE%\\.." >NUL 2>&1',
+        'echo [%DATE% %TIME%] Updater started: PID=%PID% SRC="%NEW_SRC%" CUR="%CUR_EXE%" >> "%LOG_FILE%"',
         "set /a TRIES=0",
         ":waitloop",
         'tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL',
@@ -230,36 +230,36 @@ def build_restart_batch_script(
         "        goto waitloop",
         "    )",
         ")",
-        'echo [%DATE% %TIME%] Wait loop finished after %TRIES% tries >> %LOG_FILE%',
-        'tasklist /FI "IMAGENAME eq TotalTrainTool.exe" >> %LOG_FILE% 2>&1',
+        'echo [%DATE% %TIME%] Wait loop finished after %TRIES% tries >> "%LOG_FILE%"',
+        'tasklist /FI "IMAGENAME eq TotalTrainTool.exe" >> "%LOG_FILE%" 2>&1',
         "set /a MTRIES=0",
         ":moveloop",
     ]
     if is_dir_update:
-        lines.append('xcopy /E /Y /I /Q "%NEW_SRC%\\*" %APP_DIR%\\ >> %LOG_FILE% 2>&1')
+        lines.append('xcopy /E /Y /I /Q "%NEW_SRC%\\*" "%APP_DIR%\\" >> "%LOG_FILE%" 2>&1')
     else:
-        lines.append("move /Y %NEW_SRC% %CUR_EXE% >> %LOG_FILE% 2>&1")
+        lines.append('move /Y "%NEW_SRC%" "%CUR_EXE%" >> "%LOG_FILE%" 2>&1')
     lines += [
         "if errorlevel 1 (",
         "    set /a MTRIES+=1",
-        '    echo [%DATE% %TIME%] replace attempt %MTRIES% failed >> %LOG_FILE%',
+        '    echo [%DATE% %TIME%] replace attempt %MTRIES% failed >> "%LOG_FILE%"',
         "    if %MTRIES% LSS 30 (",
         "        ping -n 2 127.0.0.1 >NUL",
         "        goto moveloop",
         "    )",
-        '    echo [%DATE% %TIME%] ERROR: Failed to replace %CUR_EXE% after %MTRIES% attempts >> %LOG_FILE%',
-        '    tasklist /FI "IMAGENAME eq TotalTrainTool.exe" >> %LOG_FILE% 2>&1',
+        '    echo [%DATE% %TIME%] ERROR: Failed to replace "%CUR_EXE%" after %MTRIES% attempts >> "%LOG_FILE%"',
+        '    tasklist /FI "IMAGENAME eq TotalTrainTool.exe" >> "%LOG_FILE%" 2>&1',
         "    exit /b 1",
         ")",
-        'echo [%DATE% %TIME%] Replaced %CUR_EXE% on attempt %MTRIES%; cleaning staging... >> %LOG_FILE%',
+        'echo [%DATE% %TIME%] Replaced "%CUR_EXE%" on attempt %MTRIES%; cleaning staging... >> "%LOG_FILE%"',
     ]
     if staging_root:
         lines.append(f'rmdir /S /Q "{staging_root}" >NUL 2>&1')
     if zip_path:
         lines.append(f'del /Q "{zip_path}" >NUL 2>&1')
     lines += [
-        'start "" /D %APP_DIR% %CUR_EXE%',
-        'echo [%DATE% %TIME%] Relaunch issued (errorlevel=%ERRORLEVEL%) >> %LOG_FILE%',
+        'start "" /D "%APP_DIR%" "%CUR_EXE%"',
+        'echo [%DATE% %TIME%] Relaunch issued (errorlevel=%ERRORLEVEL%) >> "%LOG_FILE%"',
         'del "%~f0" >NUL 2>&1',
     ]
     return "\r\n".join(lines) + "\r\n"
@@ -282,6 +282,11 @@ def launch_self_update_and_restart(
     proc_pid = pid if pid is not None else os.getpid()
     ppid = os.getppid() if hasattr(os, "getppid") else 0
     upd_log = (log_dir / "updater.log") if log_dir else (cur_exe.parent / "logs" / "updater.log")
+    try:
+        upd_log.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        upd_log = cur_exe.parent / "logs" / "updater.log"
+        upd_log.parent.mkdir(parents=True, exist_ok=True)
     script = build_restart_batch_script(
         new_source_path.resolve(),
         cur_exe,

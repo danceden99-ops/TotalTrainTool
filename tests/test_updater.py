@@ -117,7 +117,7 @@ class UpdaterTests(unittest.TestCase):
             self.assertTrue(ok)
             bat_path = Path(mock_popen.call_args[0][0][2])
             script = bat_path.read_text(encoding="utf-8")
-            self.assertIn("xcopy /E /Y /I /Q", script)
+            self.assertIn('xcopy /E /Y /I /Q "%NEW_SRC%\\*" "%APP_DIR%\\"', script)
             self.assertIn("rmdir /S /Q", script)
             bat_path.unlink(missing_ok=True)
 
@@ -153,11 +153,11 @@ class UpdaterTests(unittest.TestCase):
             self.assertTrue(bat_path.exists())
             script = bat_path.read_text(encoding="utf-8")
             self.assertIn("set PID=12345", script)
-            self.assertIn("set LOG_FILE=", script)
+            self.assertIn('set "LOG_FILE=', script)
             self.assertIn("ping -n 2 127.0.0.1", script)
             self.assertIn(":moveloop", script)
-            self.assertIn("move /Y", script)
-            self.assertIn('start "" /D', script)
+            self.assertIn('move /Y "%NEW_SRC%" "%CUR_EXE%"', script)
+            self.assertIn('start "" /D "%APP_DIR%" "%CUR_EXE%"', script)
             bat_path.unlink(missing_ok=True)
 
 
