@@ -608,8 +608,9 @@ def main_page() -> None:
             nav_buttons["aiassist"].classes(add="opacity-40")
             nav_buttons["aiassist"].tooltip("AI functions are turned off. Run Setup again to enable them.")
         ui.space()
-        ui.button("Check for Updates", icon="system_update", on_click=updater_dlg.open) \
-            .props("flat align=left no-caps").classes("w-full text-emerald-300")
+        with ui.button("App Updates", icon="system_update", on_click=updater_dlg.open) \
+                .props("flat align=left no-caps").classes("w-full text-emerald-300 whitespace-nowrap"):
+            ui.tooltip("Check for updates on GitHub")
         ui.button("Submit Logs", icon="upload_file", on_click=submit_logs.open) \
             .props("flat align=left no-caps").classes("w-full text-sky-300")
         tech_switch = ui.switch("Technician view", value=st.cfg.ui_mode == "technician",
