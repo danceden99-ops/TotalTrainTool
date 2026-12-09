@@ -3,11 +3,13 @@ import json
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
 import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -16,6 +18,7 @@ from version import __version__
 log = logging.getLogger("totaltraintool")
 
 GITHUB_RELEASES_URL = "https://api.github.com/repos/danceden99-ops/TotalTrainTool/releases?per_page=20"
+ZIP_ASSET_NAME = "TotalTrainTool.zip"
 EXE_ASSET_NAME = "TotalTrainTool.exe"
 
 
@@ -68,16 +71,27 @@ def fetch_github_releases(
         if not tag:
             continue
         assets = item.get("assets") or []
-        exe_asset = None
-        for a in assets:
-            if not isinstance(a, dict):
-                continue
-            name = str(a.get("name") or "")
-            if name.lower() == EXE_ASSET_NAME.lower():
-                exe_asset = a
+        chosen_asset = None
+        asset_kind = ""
+        for target_name, kind in ((ZIP_ASSET_NAME, "zip"), (EXE_ASSET_NAME, "exe")):
+            for a in assets:
+                if isinstance(a, dict) and str(a.get("name") or "").lower() == target_name.lower():
+                    chosen_asset = a
+                    asset_kind = kind
+                    break
+            if chosen_asset:
                 break
-            if name.lower().endswith(".exe") and exe_asset is None:
-                exe_asset = a
+        if not chosen_asset:
+            for a in assets:
+                if not isinstance(a, dict):
+                    continue
+                name = str(a.get("name") or "").lower()
+                if name.endswith(".zip"):
+                    chosen_asset, asset_kind = a, "zip"
+                    break
+                if name.endswith(".exe"):
+                    chosen_asset, asset_kind = a, "exe"
+                    break
 
         tag_tuple = parse_version(tag)
         published = str(item.get("published_at") or "")[:10]
@@ -87,24 +101,26 @@ def fetch_github_releases(
             "published_at": published,
             "body": str(item.get("body") or "").strip(),
             "prerelease": bool(item.get("prerelease")),
-            "asset_name": str(exe_asset.get("name") or "") if exe_asset else "",
-            "asset_url": str(exe_asset.get("browser_download_url") or "") if exe_asset else "",
-            "asset_size": int(exe_asset.get("size") or 0) if exe_asset else 0,
+            "asset_name": str(chosen_asset.get("name") or "") if chosen_asset else "",
+            "asset_url": str(chosen_asset.get("browser_download_url") or "") if chosen_asset else "",
+            "asset_size": int(chosen_asset.get("size") or 0) if chosen_asset else 0,
+            "asset_kind": asset_kind,
             "is_current": tag_tuple == cur_tuple,
             "is_newer": tag_tuple > cur_tuple,
         })
     return releases
 
 
-def download_release_exe(
+def download_release_asset(
     asset_url: str,
     dest_path: Path,
+    expected_kind: str = "zip",
     on_progress: Optional[Callable[[int, int], None]] = None,
     timeout: float = 120.0,
 ) -> Path:
-    """Download a release .exe to dest_path atomically and verify PE ('MZ') header."""
+    """Download a release .zip or .exe to dest_path atomically and validate its header."""
     if not asset_url:
-        raise ValueError("No downloadable .exe asset URL for this release.")
+        raise ValueError("No downloadable release asset URL.")
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     part_path = dest_path.with_name(dest_path.name + ".part")
 
@@ -126,10 +142,14 @@ def download_release_exe(
                     if on_progress:
                         on_progress(downloaded, total)
 
-        with part_path.open("rb") as fh:
-            magic = fh.read(2)
-        if magic != b"MZ":
-            raise ValueError("Downloaded file is not a valid Windows executable.")
+        if expected_kind == "zip":
+            if not zipfile.is_zipfile(part_path):
+                raise ValueError("Downloaded file is not a valid ZIP archive.")
+        else:
+            with part_path.open("rb") as fh:
+                magic = fh.read(2)
+            if magic != b"MZ":
+                raise ValueError("Downloaded file is not a valid Windows executable.")
 
         part_path.replace(dest_path)
         return dest_path
@@ -138,80 +158,146 @@ def download_release_exe(
         raise
 
 
+def download_release_exe(
+    asset_url: str,
+    dest_path: Path,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+    timeout: float = 120.0,
+) -> Path:
+    """Backward-compatible wrapper for downloading a single .exe release asset."""
+    return download_release_asset(asset_url, dest_path, expected_kind="exe", on_progress=on_progress, timeout=timeout)
+
+
+def extract_release_zip(zip_path: Path, staging_dir: Path) -> Path:
+    """Safely extract a TotalTrainTool.zip bundle into staging_dir and return the folder containing TotalTrainTool.exe."""
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir, ignore_errors=True)
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    root_resolved = staging_dir.resolve()
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            rel = Path(member.filename)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"Unsafe path in release zip: {member.filename}")
+            target = (staging_dir / rel).resolve()
+            if target != root_resolved and root_resolved not in target.parents:
+                raise ValueError(f"Unsafe extraction target: {member.filename}")
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src, target.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+    if (staging_dir / EXE_ASSET_NAME).is_file():
+        return staging_dir
+    for candidate in staging_dir.rglob(EXE_ASSET_NAME):
+        if candidate.is_file():
+            return candidate.parent
+    raise ValueError(f"{EXE_ASSET_NAME} not found inside {zip_path.name}.")
+
+
 def build_restart_batch_script(
-    new_exe: Path,
+    new_source: Path,
     current_exe: Path,
     pid: int,
     log_file: Optional[Path] = None,
+    is_dir_update: bool = False,
+    zip_path: Optional[Path] = None,
+    staging_root: Optional[Path] = None,
 ) -> str:
-    """Return a Windows batch script that waits for pid, replaces current_exe, logs progress, and relaunches it."""
+    """Return a Windows batch script that waits for pid, replaces app files, logs progress, and relaunches."""
     app_dir = current_exe.parent
     upd_log = log_file or (app_dir / "logs" / "updater.log")
-    return (
-        "@echo off\r\n"
-        "setlocal\r\n"
-        f"set PID={int(pid)}\r\n"
-        f'set NEW_EXE="{new_exe}"\r\n'
-        f'set CUR_EXE="{current_exe}"\r\n'
-        f'set APP_DIR="{app_dir}"\r\n'
-        f'set LOG_FILE="{upd_log}"\r\n'
-        f'if not exist "{upd_log.parent}" mkdir "{upd_log.parent}" >NUL 2>&1\r\n'
-        'echo [%DATE% %TIME%] Updater started: PID=%PID% NEW=%NEW_EXE% CUR=%CUR_EXE% >> %LOG_FILE%\r\n'
-        "set /a TRIES=0\r\n"
-        ":waitloop\r\n"
-        'tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL\r\n'
-        "if not errorlevel 1 (\r\n"
-        "    set /a TRIES+=1\r\n"
-        "    if %TRIES% LSS 30 (\r\n"
-        "        ping -n 2 127.0.0.1 >NUL\r\n"
-        "        goto waitloop\r\n"
-        "    )\r\n"
-        ")\r\n"
-        'echo [%DATE% %TIME%] Wait loop finished after %TRIES% tries >> %LOG_FILE%\r\n'
-        'tasklist /FI "IMAGENAME eq TotalTrainTool.exe" >> %LOG_FILE% 2>&1\r\n'
-        "set /a MTRIES=0\r\n"
-        ":moveloop\r\n"
-        "move /Y %NEW_EXE% %CUR_EXE% >> %LOG_FILE% 2>&1\r\n"
-        "if errorlevel 1 (\r\n"
-        "    set /a MTRIES+=1\r\n"
-        '    echo [%DATE% %TIME%] move attempt %MTRIES% failed >> %LOG_FILE%\r\n'
-        "    if %MTRIES% LSS 30 (\r\n"
-        "        ping -n 2 127.0.0.1 >NUL\r\n"
-        "        goto moveloop\r\n"
-        "    )\r\n"
-        '    echo [%DATE% %TIME%] ERROR: Failed to replace %CUR_EXE% after %MTRIES% attempts >> %LOG_FILE%\r\n'
-        '    tasklist /FI "IMAGENAME eq TotalTrainTool.exe" >> %LOG_FILE% 2>&1\r\n'
-        "    exit /b 1\r\n"
-        ")\r\n"
-        'echo [%DATE% %TIME%] Replaced %CUR_EXE% on attempt %MTRIES%; launching... >> %LOG_FILE%\r\n'
-        'start "" /D %APP_DIR% %CUR_EXE%\r\n'
-        'echo [%DATE% %TIME%] Relaunch issued (errorlevel=%ERRORLEVEL%) >> %LOG_FILE%\r\n'
-        'del "%~f0" >NUL 2>&1\r\n'
-    )
+    lines = [
+        "@echo off",
+        "setlocal",
+        f"set PID={int(pid)}",
+        f'set NEW_SRC="{new_source}"',
+        f'set CUR_EXE="{current_exe}"',
+        f'set APP_DIR="{app_dir}"',
+        f'set LOG_FILE="{upd_log}"',
+        f'if not exist "{upd_log.parent}" mkdir "{upd_log.parent}" >NUL 2>&1',
+        'echo [%DATE% %TIME%] Updater started: PID=%PID% SRC=%NEW_SRC% CUR=%CUR_EXE% >> %LOG_FILE%',
+        "set /a TRIES=0",
+        ":waitloop",
+        'tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL',
+        "if not errorlevel 1 (",
+        "    set /a TRIES+=1",
+        "    if %TRIES% LSS 30 (",
+        "        ping -n 2 127.0.0.1 >NUL",
+        "        goto waitloop",
+        "    )",
+        ")",
+        'echo [%DATE% %TIME%] Wait loop finished after %TRIES% tries >> %LOG_FILE%',
+        'tasklist /FI "IMAGENAME eq TotalTrainTool.exe" >> %LOG_FILE% 2>&1',
+        "set /a MTRIES=0",
+        ":moveloop",
+    ]
+    if is_dir_update:
+        lines.append('xcopy /E /Y /I /Q "%NEW_SRC%\\*" %APP_DIR%\\ >> %LOG_FILE% 2>&1')
+    else:
+        lines.append("move /Y %NEW_SRC% %CUR_EXE% >> %LOG_FILE% 2>&1")
+    lines += [
+        "if errorlevel 1 (",
+        "    set /a MTRIES+=1",
+        '    echo [%DATE% %TIME%] replace attempt %MTRIES% failed >> %LOG_FILE%',
+        "    if %MTRIES% LSS 30 (",
+        "        ping -n 2 127.0.0.1 >NUL",
+        "        goto moveloop",
+        "    )",
+        '    echo [%DATE% %TIME%] ERROR: Failed to replace %CUR_EXE% after %MTRIES% attempts >> %LOG_FILE%',
+        '    tasklist /FI "IMAGENAME eq TotalTrainTool.exe" >> %LOG_FILE% 2>&1',
+        "    exit /b 1",
+        ")",
+        'echo [%DATE% %TIME%] Replaced %CUR_EXE% on attempt %MTRIES%; cleaning staging... >> %LOG_FILE%',
+    ]
+    if staging_root:
+        lines.append(f'rmdir /S /Q "{staging_root}" >NUL 2>&1')
+    if zip_path:
+        lines.append(f'del /Q "{zip_path}" >NUL 2>&1')
+    lines += [
+        'start "" /D %APP_DIR% %CUR_EXE%',
+        'echo [%DATE% %TIME%] Relaunch issued (errorlevel=%ERRORLEVEL%) >> %LOG_FILE%',
+        'del "%~f0" >NUL 2>&1',
+    ]
+    return "\r\n".join(lines) + "\r\n"
 
 
 def launch_self_update_and_restart(
-    new_exe_path: Path,
+    new_source_path: Path,
     current_exe_path: Optional[Path] = None,
     pid: Optional[int] = None,
     log_dir: Optional[Path] = None,
+    is_dir_update: bool = False,
+    zip_path: Optional[Path] = None,
+    staging_root: Optional[Path] = None,
 ) -> Tuple[bool, str]:
-    """Spawn a detached Windows batch helper to swap the .exe and relaunch with existing settings."""
+    """Spawn a detached Windows batch helper to swap app files and relaunch with existing settings."""
     if not is_frozen_exe() and current_exe_path is None:
-        return False, f"Downloaded to {new_exe_path} (not running as frozen .exe)."
+        return False, f"Downloaded to {new_source_path} (not running as frozen .exe)."
 
     cur_exe = (current_exe_path or Path(sys.executable)).resolve()
     proc_pid = pid if pid is not None else os.getpid()
     ppid = os.getppid() if hasattr(os, "getppid") else 0
     upd_log = (log_dir / "updater.log") if log_dir else (cur_exe.parent / "logs" / "updater.log")
-    script = build_restart_batch_script(new_exe_path.resolve(), cur_exe, proc_pid, log_file=upd_log)
+    script = build_restart_batch_script(
+        new_source_path.resolve(),
+        cur_exe,
+        proc_pid,
+        log_file=upd_log,
+        is_dir_update=is_dir_update,
+        zip_path=zip_path.resolve() if zip_path else None,
+        staging_root=staging_root.resolve() if staging_root else None,
+    )
 
     bat_path = Path(tempfile.gettempdir()) / f"ttt_update_{proc_pid}.bat"
     bat_path.write_text(script, encoding="utf-8")
 
     log.info(
-        "UPDATE launch batch: pid=%s ppid=%s cur_exe=%s new_exe=%s bat=%s upd_log=%s",
-        proc_pid, ppid, cur_exe, new_exe_path.resolve(), bat_path, upd_log,
+        "UPDATE launch batch: pid=%s ppid=%s is_dir=%s cur_exe=%s new_src=%s bat=%s upd_log=%s",
+        proc_pid, ppid, is_dir_update, cur_exe, new_source_path.resolve(), bat_path, upd_log,
     )
 
     flags = (

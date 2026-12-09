@@ -1,8 +1,10 @@
 """Unit tests for updater (version parsing, GitHub release fetching, PE download check, restart helper)."""
+import io
 import json
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
@@ -53,7 +55,7 @@ class UpdaterTests(unittest.TestCase):
                 "prerelease": False,
                 "assets": [
                     {"name": "Guide.pdf", "browser_download_url": "https://x/guide.pdf", "size": 100},
-                    {"name": "TotalTrainTool.exe", "browser_download_url": "https://x/ttt.exe", "size": 5000000},
+                    {"name": "TotalTrainTool.zip", "browser_download_url": "https://x/ttt.zip", "size": 5000000},
                 ],
             },
             {
@@ -80,9 +82,44 @@ class UpdaterTests(unittest.TestCase):
         self.assertEqual([r["tag_name"] for r in rels], ["v3.2.0", "v3.1.1"])
         self.assertTrue(rels[0]["is_newer"])
         self.assertFalse(rels[0]["is_current"])
-        self.assertEqual(rels[0]["asset_url"], "https://x/ttt.exe")
+        self.assertEqual(rels[0]["asset_url"], "https://x/ttt.zip")
+        self.assertEqual(rels[0]["asset_kind"], "zip")
         self.assertTrue(rels[1]["is_current"])
         self.assertFalse(rels[1]["is_newer"])
+        self.assertEqual(rels[1]["asset_kind"], "exe")
+
+    def test_extract_release_zip_and_dir_update_batch(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            zpath = d / "TotalTrainTool_update.zip"
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("TotalTrainTool.exe", b"MZnew")
+                zf.writestr("_internal/lib.dll", b"dll")
+            zpath.write_bytes(buf.getvalue())
+
+            with patch("urllib.request.urlopen", return_value=_FakeHttpResp(buf.getvalue())):
+                dl = updater.download_release_asset("https://x/ttt.zip", zpath, expected_kind="zip")
+            self.assertEqual(dl, zpath)
+
+            staging = d / "_update_staging"
+            src_dir = updater.extract_release_zip(zpath, staging)
+            self.assertEqual(src_dir, staging)
+            self.assertTrue((src_dir / "TotalTrainTool.exe").is_file())
+            self.assertTrue((src_dir / "_internal" / "lib.dll").is_file())
+
+            cur = d / "TotalTrainTool.exe"
+            cur.write_bytes(b"MZold")
+            with patch("subprocess.Popen", return_value=type("P", (), {"pid": 9999})()) as mock_popen:
+                ok, _ = updater.launch_self_update_and_restart(
+                    src_dir, current_exe_path=cur, pid=12345, is_dir_update=True, zip_path=zpath, staging_root=staging
+                )
+            self.assertTrue(ok)
+            bat_path = Path(mock_popen.call_args[0][0][2])
+            script = bat_path.read_text(encoding="utf-8")
+            self.assertIn("xcopy /E /Y /I /Q", script)
+            self.assertIn("rmdir /S /Q", script)
+            bat_path.unlink(missing_ok=True)
 
     def test_download_release_exe_validates_mz_header(self) -> None:
         with tempfile.TemporaryDirectory() as td:

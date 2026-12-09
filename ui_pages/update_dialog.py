@@ -11,7 +11,8 @@ from nicegui import app, ui
 
 from config import APP_DIR, save_config
 from updater import (
-    download_release_exe,
+    download_release_asset,
+    extract_release_zip,
     fetch_github_releases,
     is_frozen_exe,
     launch_self_update_and_restart,
@@ -130,17 +131,23 @@ def build(app_state):
                 except Exception:
                     pass
 
+                kind = rel.get("asset_kind") or ("zip" if rel["asset_name"].lower().endswith(".zip") else "exe")
                 if is_frozen_exe():
                     cur_exe = Path(sys.executable).resolve()
-                    dest = cur_exe.with_name(cur_exe.name + ".new")
+                    dest = (
+                        cur_exe.with_name("TotalTrainTool_update.zip")
+                        if kind == "zip"
+                        else cur_exe.with_name(cur_exe.name + ".new")
+                    )
                 else:
-                    dest = APP_DIR / "dist" / f"TotalTrainTool_{rel['tag_name']}.exe"
+                    ext = ".zip" if kind == "zip" else ".exe"
+                    dest = APP_DIR / "dist" / f"TotalTrainTool_{rel['tag_name']}{ext}"
 
                 log.info(
-                    "UPDATE download start: current=v%s target=%s frozen=%s sys_exe=%s dest=%s",
-                    __version__, rel["tag_name"], is_frozen_exe(), sys.executable, dest,
+                    "UPDATE download start: current=v%s target=%s kind=%s frozen=%s sys_exe=%s dest=%s",
+                    __version__, rel["tag_name"], kind, is_frozen_exe(), sys.executable, dest,
                 )
-                await asyncio.to_thread(download_release_exe, rel["asset_url"], dest)
+                await asyncio.to_thread(download_release_asset, rel["asset_url"], dest, kind)
                 log.info(
                     "UPDATE download complete: dest=%s size=%s bytes",
                     dest, dest.stat().st_size if dest.exists() else 0,
@@ -148,7 +155,19 @@ def build(app_state):
 
                 if is_frozen_exe():
                     app_state.stop_capture()
-                    ok, msg = launch_self_update_and_restart(dest, log_dir=app_state._log_dir())
+                    if kind == "zip":
+                        staging_root = cur_exe.parent / "_update_staging"
+                        status_lbl.set_text(f"Extracting {rel['asset_name']}...")
+                        src_dir = await asyncio.to_thread(extract_release_zip, dest, staging_root)
+                        ok, msg = launch_self_update_and_restart(
+                            src_dir,
+                            log_dir=app_state._log_dir(),
+                            is_dir_update=True,
+                            zip_path=dest,
+                            staging_root=staging_root,
+                        )
+                    else:
+                        ok, msg = launch_self_update_and_restart(dest, log_dir=app_state._log_dir())
                     log.info("UPDATE self-restart result: ok=%s msg=%s", ok, msg)
                     _flush_logs()
                     if ok:
