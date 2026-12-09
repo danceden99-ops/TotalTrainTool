@@ -1,10 +1,8 @@
-# TotalTrainTool 3.x — Passive DCC Operating-Board Monitor & Diagnostic Suite
+# TotalTrainTool — Passive DCC Operating-Board Monitor & Diagnostic Suite
 
 **TotalTrainTool** is a passive, read-only Windows diagnostic and monitoring application built with **Python + NiceGUI**. It is tailored for model railroad layouts using a **Digitrax DCS52 Zephyr Express**, a **Digitrax LNWI (LocoNet WiFi Interface)**, and an optional **JMRI** server.
 
 The tool runs a local web server on your Windows PC and serves a live dashboard at `http://localhost:8080`. It listens on all network interfaces, so a phone or tablet on your home Wi-Fi can open `http://<pc-ip>:8080` (there is **no login**, so only use it on a network you trust).
-
-> **Release lineage:** **1.x** was the original passive sniffer (four flat tabs). **2.x** added the operating-board navigation, alerting, occupancy and transponding tracking, consist views, passive Layer 2 / Layer 3 correlation and JMRI roster integration. **3.x** (this version, `3.1.0`) adds **AI-assisted analysis** of the data the app collects (3.0) and a **JMRI-aware setup wizard** that waits for JMRI instead of failing (3.1). A copy of the tested 1.x source is kept in `archive/release_1.x_baseline/`.
 
 ---
 
@@ -18,9 +16,38 @@ The tool runs a local web server on your Windows PC and serves a live dashboard 
 
 ---
 
-## What's New in 3.x
+## Installation, Program Folder & Updates
 
-### JMRI-aware setup, and waiting for connections (new in 3.1)
+### 1. Manual install from GitHub (`TotalTrainTool.zip`)
+1. Open the GitHub **Releases** page: [github.com/danceden99-ops/TotalTrainTool/releases](https://github.com/danceden99-ops/TotalTrainTool/releases).
+2. Download **`TotalTrainTool.zip`** from the latest release.
+3. Extract **all** contents of `TotalTrainTool.zip` into a folder on your PC (for example `C:\TotalTrainTool\`). Avoid placing it inside a cloud-synced folder (such as Google Drive or OneDrive) so continuous log writes do not trigger constant cloud re-uploads.
+4. Double-click **`TotalTrainTool.exe`** to start the app.
+
+> **Manual upgrade:** Extract the new `TotalTrainTool.zip` into your existing program folder and allow it to replace `TotalTrainTool.exe` and `_internal\`. Your `sniffer_config.json` and `logs\` folder are not overwritten by the zip and are kept intact.
+
+### 2. In-program update (available starting in `v3.1.8`)
+1. Ensure the PC has an active internet connection (if you are connected only to the LNWI Wi-Fi, switch back to your regular network first).
+2. In the left navigation rail under **SYSTEM**, click **Check for Updates** (your current version is shown in the badge next to **TotalTrainTool** in the top bar).
+3. Select the release you want to install and start the update.
+4. TotalTrainTool downloads `TotalTrainTool.zip` into the program folder, replaces `TotalTrainTool.exe` and `_internal\` in place while preserving your existing `sniffer_config.json` and `logs\`, and automatically restarts the updated version.
+*(Note: in-program updates apply when running the packaged `TotalTrainTool.exe` release; if you run from Python source, use `git pull` instead.)*
+
+### 3. Running program directory structure
+When you extract `TotalTrainTool.zip` and run `TotalTrainTool.exe`, your program folder contains:
+
+| File / Folder | Purpose |
+| :--- | :--- |
+| `TotalTrainTool.exe` | Main application executable. |
+| `_internal\` | **PyInstaller runtime directory.** Holds the embedded Python interpreter, NiceGUI web framework, supporting libraries, and runtime assets required by `TotalTrainTool.exe`. **Keep `_internal\` in the same folder as `TotalTrainTool.exe`**—do not delete or move it. Packaging as a folder (`--onedir`) with `_internal\` instead of a single self-extracting `.exe` avoids the packer stub that commonly triggers Windows Defender false positives and lets the app start faster. |
+| `sniffer_config.json` | Your saved configuration (Layer 2/3 settings, logging options, roster path, AI keys/models). Created next to `TotalTrainTool.exe` (or next to `app.py` when running from source) when you finish the Setup Wizard or save Setup. |
+| `logs\` | Default log and capture folder (`log_dir` in **Setup → Logging**, created on first use). Contains: <br>• `totaltraintool.log` (and rotated backups `.1`, `.2`) — runtime program log <br>• `updater.log` — written during an in-program update <br>• `.csv` / `.json` captures & exports (`dcc_stream_YYYYMMDD.csv`, `dcc_alertlog_YYYYMMDD.csv`, `dcc_session_*.csv/.json`, `dcc_alerts_*.csv`) <br>• `ai_prompts\`, `ai_reports\`, `ai_transcripts\` — locally saved AI prompts, Word reports, and chat transcripts |
+
+---
+
+## Features & Capabilities
+
+### JMRI-aware setup and waiting for connections
 
 * **The setup wizard looks for JMRI on this PC** (read-only). It finds the program folder (`Program Files\JMRI` or `Program Files (x86)\JMRI`) and your most recently used JMRI profile under `%USERPROFILE%\JMRI`, and reads only: the LocoNetOverTcp, WiThrottle and web server ports, which of those servers JMRI starts by itself, the kind of LocoNet connection JMRI uses (its built-in simulator, hardware, or other), and how many locomotives its roster holds. It never writes to JMRI's files. The wizard then probes the ports JMRI is set to use to see which servers are actually running, and shows advice under the Layer 2, Layer 3 and Roster steps (for example "JMRI is set to start its WiThrottle server but it is not answering yet", or "JMRI's own connection is its simulator, so this traffic is simulated").
 * **A warning for an unusable JMRI setup.** If JMRI is found, is set to use the DCS52 over USB, and none of its LocoNetOverTcp or WiThrottle servers are turned on (set to start or running), the Layer 2 and Layer 3 steps show a warning: JMRI should not run alongside TotalTrainTool like that, because JMRI holds the USB port and there are no servers to read from. The preferred setup is to let JMRI start first, attached to the DCS52 over USB, with its Layer 2 and Layer 3 servers turned on.
@@ -57,9 +84,9 @@ Notes: free Gemini accounts may use pasted content to improve Google's products,
 
 **Disable AI functions (Setup → AI Assistant, also the first thing in the wizard's AI step).** For anyone who wants no AI at all: switch it on and the wizard skips the rest of the AI step. The **AI Assist** menu item stays in the list but is greyed out; pressing it shows a message explaining that AI is turned off, with a button to run the Setup Wizard again. While disabled the program never contacts Google or Groq (no model checks at start-up, no key tests, no chat), and saved keys and models are kept but unused. Turn the switch off again in Setup to re-enable AI Assist. The Analysis page is local and is not affected. Setting: `ai_enabled` in `sniffer_config.json`.
 
-**AI keys and models (Setup → AI Assistant, also a wizard step).** Optional, and only needed for the in-app chat. Two free providers are supported, each with its own key: **Google Gemini** (key from aistudio.google.com/apikey) and **Groq** (key from console.groq.com/keys). Paste keys on the PC itself (the fields are not available from tablets or phones). The app fixes common paste mistakes (spaces or line breaks, quotation marks, a `NAME=` prefix, hidden characters), tells you what it changed, and flags a key with a space inside or one pasted twice. Only **Test key** decides whether a key works: it asks the provider which models the key can use, reports in plain words whether the key is accepted, rejected, restricted, rate-limited or could not reach the provider, and loads the model list (never built into the program). Then choose a **primary model** and, optionally, a **backup model**; each can be on either provider. At start-up the app warns if a saved model is no longer offered. Keys are stored only in `sniffer_config.json`, shown only masked, and redacted from Submit Logs. Testing sends only your key to that provider. Settings saved by earlier 3.x versions (one Gemini key and model) carry over as the primary model.
+**AI keys and models (Setup → AI Assistant, also a wizard step).** Optional, and only needed for the in-app chat. Two free providers are supported, each with its own key: **Google Gemini** (key from aistudio.google.com/apikey) and **Groq** (key from console.groq.com/keys). Paste keys on the PC itself (the fields are not available from tablets or phones). The app fixes common paste mistakes (spaces or line breaks, quotation marks, a `NAME=` prefix, hidden characters), tells you what it changed, and flags a key with a space inside or one pasted twice. Only **Test key** decides whether a key works: it asks the provider which models the key can use, reports in plain words whether the key is accepted, rejected, restricted, rate-limited or could not reach the provider, and loads the model list (never built into the program). Then choose a **primary model** and, optionally, a **backup model**; each can be on either provider. At start-up the app warns if a saved model is no longer offered. Keys are stored only in `sniffer_config.json`, shown only masked, and redacted from Submit Logs. Testing sends only your key to that provider.
 
-**In-app AI chat (new in 3.1, on the AI Assist page).** Works from a browser on the PC itself only; tablets and phones keep copy, download and Open Gemini (Send is disabled there with a note). It uses the keys and models saved in Setup → AI Assistant.
+**In-app AI chat (on the AI Assist page).** Works from a browser on the PC itself only; tablets and phones keep copy, download and Open Gemini (Send is disabled there with a note). It uses the keys and models saved in Setup → AI Assistant.
 * **Choosing who answers.** The API chat has **Provider** and **Model** drop-downs that start at your Setup primary; change them for this conversation only (Setup keeps the default). **Refresh models** loads the provider's current list. Switching mid-conversation is allowed: the history is resent to the new model.
 * **Backup model.** If a send fails with a temporary or model-specific problem (busy or HTTP 5xx, over a free limit, model retired, timeout, empty answer), the same conversation is sent once to your backup model, which can be on the other provider, and the answer says which model replied. Problems that a second model cannot fix (bad key, conversation too long, blocked content, no internet) are not retried. If both fail, the message names both and their reasons.
 * **The API chat has its own message box and the same quick-prompt buttons as the copy-and-paste card.** A line above the box says exactly what the first message will attach (digest, number of event rows, alerts, roster names, data source) before you press Send. If you leave the box empty on the first send, the question from the copy-and-paste card is used. The copy-and-paste card never sends anything.
@@ -83,7 +110,7 @@ Notes: free Gemini accounts may use pasted content to improve Google's products,
 | **DIAGNOSE** | **WiThrottle** | LNWI/WiThrottle telemetry, capacity, and Layer 2 / Layer 3 correlation statistics |
 | | **Messages** | The raw decoded message log (with a roster **Name** column); formerly *Stream* |
 | | **Analysis** | Local only: session digest, on-screen local analysis, Word report and log viewer |
-| | **AI Assist** | Prompt to copy and paste into Gemini, and the API chat (Google Gemini or Groq); new in 3.1 |
+| | **AI Assist** | Prompt to copy and paste into Gemini, and the API chat (Google Gemini or Groq) |
 | **FLEET** | **Roster** | Loaded JMRI roster, unrostered addresses, speed-step (CV29) mismatches |
 | **SYSTEM** | **Housekeeping** | Log and CSV files plus saved prompt copies and reports, storage used against your limit, full folder paths with Open folder buttons (PC only), select and delete |
 
@@ -159,7 +186,7 @@ Open `http://<pc-ip>:8080` in **Safari**, tap **Share → Add to Home Screen**. 
 
 ---
 
-## Verification Status (please read)
+## Verification Status
 
 | Area | Status |
 | :--- | :--- |
@@ -174,13 +201,6 @@ Open `http://<pc-ip>:8080` in **Safari**, tap **Share → Add to Home Screen**. 
 | Wi-Fi parsing | Assumes English-language Windows `netsh` output |
 | Key test against Google | Tested with a simulated network only; try it once with your real key |
 | Tray icon, startup entry, copy / download from Analysis on iPad | Windows-only or browser-only behavior; verify on your devices |
-
-### Behavior notes from earlier releases
-* Connection errors (`USB Error: …`, `TCP Error: …`) **stay visible** instead of being replaced by "Disconnected".
-* **Freeze display** on the Messages page only holds the view still; capture and exports keep running.
-* Slot usage is reported by threshold alerts, not a per-packet alert.
-* The simulator is a scripted ~90-second scenario that exercises every alert; with it you can demo the whole app without hardware.
-* The Messages filters (address text, hide idle) are remembered in `sniffer_config.json`.
 
 ---
 
@@ -240,9 +260,8 @@ Enabling the **Layer 3 Passive WiThrottle Monitor** alongside **Layer 2** adds:
 | `stream_logger.py`, `housekeeping.py` | Continuous daily CSV logging, alert export, disk cap, and log-file listing / deletion |
 | `log_submitter.py` | Program log, and the sanitized Submit Logs bundle |
 | `pwa.py` | Home-screen manifest, generated icons, iOS meta tags, safe-area CSS, compact-layout switch, iOS audio unlock |
-| `version.py` | Release number (`3.1.0`) |
+| `version.py` | Application release version |
 | `tests/` | Unit tests (no NiceGUI needed) |
-| `archive/release_1.x_baseline/` | Copy of the tested 1.x source |
 | `simulated_traffic/` | LocoNet test data, generator and JMRI replay instructions |
 | `doc/` | Roadmap, AI assistant plan, layout guide, testing guide and architecture figure |
 | `requirements.txt` | `nicegui`, `pyserial`, `pystray`, `pillow` |
@@ -257,73 +276,46 @@ python replay_capture.py "path\to\dcc_session_XXXX.csv" --roster "path\to\roster
 
 ---
 
-## Installation, Program Folder & Updates
+## Additional Software Required & Windows Installation Commands
 
-### 1. Manual install from GitHub (`TotalTrainTool.zip`)
-1. Open the GitHub **Releases** page: [github.com/danceden99-ops/TotalTrainTool/releases](https://github.com/danceden99-ops/TotalTrainTool/releases).
-2. Download **`TotalTrainTool.zip`** from the latest release.
-3. Extract **all** contents of `TotalTrainTool.zip` into a folder on your PC (for example `C:\TotalTrainTool\`). Avoid placing it inside a cloud-synced folder (such as Google Drive or OneDrive) so continuous log writes do not trigger constant cloud re-uploads.
-4. Double-click **`TotalTrainTool.exe`** to start the app.
-
-> **Manual upgrade:** Extract the new `TotalTrainTool.zip` into your existing program folder and allow it to replace `TotalTrainTool.exe` and `_internal\`. Your `sniffer_config.json` and `logs\` folder are not overwritten by the zip and are kept intact.
-
-### 2. In-program update (available starting in `v3.1.8`)
-1. Ensure the PC has an active internet connection (if you are connected only to the LNWI Wi-Fi, switch back to your regular network first).
-2. In the left navigation rail under **SYSTEM**, click **Check for Updates** (your current version is shown in the badge next to **TotalTrainTool** in the top bar).
-3. Select the release you want to install and start the update.
-4. TotalTrainTool downloads `TotalTrainTool.zip` into the program folder, replaces `TotalTrainTool.exe` and `_internal\` in place while preserving your existing `sniffer_config.json` and `logs\`, and automatically restarts the updated version.
-*(Note: in-program updates apply when running the packaged `TotalTrainTool.exe` release; if you run from Python source, use `git pull` instead.)*
-
-### 3. Running program directory structure
-When you extract `TotalTrainTool.zip` and run `TotalTrainTool.exe`, your program folder contains:
-
-| File / Folder | Purpose |
-| :--- | :--- |
-| `TotalTrainTool.exe` | Main application executable. |
-| `_internal\` | **PyInstaller runtime directory.** Holds the embedded Python interpreter, NiceGUI web framework, supporting libraries, and runtime assets required by `TotalTrainTool.exe`. **Keep `_internal\` in the same folder as `TotalTrainTool.exe`**—do not delete or move it. Packaging as a folder (`--onedir`) with `_internal\` instead of a single self-extracting `.exe` avoids the packer stub that commonly triggers Windows Defender false positives and lets the app start faster. |
-| `sniffer_config.json` | Your saved configuration (Layer 2/3 settings, logging options, roster path, AI keys/models). Created next to `TotalTrainTool.exe` (or next to `app.py` when running from source) when you finish the Setup Wizard or save Setup. |
-| `logs\` | Default log and capture folder (`log_dir` in **Setup → Logging**, created on first use). Contains: <br>• `totaltraintool.log` (and rotated backups `.1`, `.2`) — runtime program log <br>• `updater.log` — written during an in-program update <br>• `.csv` / `.json` captures & exports (`dcc_stream_YYYYMMDD.csv`, `dcc_alertlog_YYYYMMDD.csv`, `dcc_session_*.csv/.json`, `dcc_alerts_*.csv`) <br>• `ai_prompts\`, `ai_reports\`, `ai_transcripts\` — locally saved AI prompts, Word reports, and chat transcripts |
+### Required just to run the packaged release (`TotalTrainTool.exe`)
+1. **Operating system and browser:**
+   * **Windows 10 or Windows 11 (64-bit)**
+   * Any modern web browser (**Microsoft Edge**, **Google Chrome**, or **Firefox**)
+   * No Python installation or internet connection is required to run `TotalTrainTool.exe` offline. An internet connection is only used for optional features (**Check for Updates**, **AI Assist**, **Submit Logs**, and JMRI web roster sync).
+2. **DCS52 USB serial driver check** *(only if using Direct USB mode)*:
+   ```powershell
+   Get-PnpDevice -Class Ports -Status OK | Format-Table FriendlyName, Status
+   ```
+   (or **Device Manager → Ports (COM & LPT)**).
+3. **Optional: JMRI and Java** *(only for `LocoNetOverTcp`, JMRI WiThrottle, or JMRI web roster sync)*:
+   1. Open **JMRI** (Java 11 or 17) **before** starting TotalTrainTool if JMRI should own the DCS52 USB port. If TotalTrainTool starts first it keeps looking for JMRI's servers for 5 minutes.
+   2. **LocoNet → Start LocoNetOverTcp Server** (default TCP port `1234`).
+   3. In TotalTrainTool **Setup**, choose **JMRI LocoNetOverTcp (TCP Socket)** at `127.0.0.1:1234`.
+   4. For roster sync, enable JMRI's web server (default port `12080`).
 
 ---
 
-## Additional Software Required & Windows Installation Commands
+### Required only to run or build locally from source (instead of using GitHub release binaries)
+An internet connection is required **once** to install Python and its supporting packages.
 
-### 1. Operating system and browser
-* **Windows 10 or Windows 11 (64-bit)**
-* Any modern web browser (**Microsoft Edge**, **Google Chrome**, or **Firefox**)
-* An internet connection is required **only once** to install Python and its packages (not needed for the standalone `TotalTrainTool.exe` release). After setup the tool runs offline; only the optional AI handoff, Submit Logs and roster web sync use the network.
-
-### 2. Install Python 3.10+ (when running from source)
-```powershell
-winget install -e --id Python.Python.3.12
-```
-or download the 64-bit installer from [python.org/downloads](https://www.python.org/downloads/) with **"Add python.exe to PATH"** checked.
-
-### 3. Install Python supporting libraries
-* `nicegui>=2.0.0` (local FastAPI/WebSocket web UI framework)
-* `pyserial>=3.5` (Windows USB COM port reader and port scanner)
-* `pystray` and `pillow` (tray icon)
-
-**Automatic:** double-click **`Run_TotalTrainTool.bat`** (creates `%LOCALAPPDATA%\TotalTrainTool\venv` and installs `requirements.txt`).
-
-**Manual (PowerShell):**
-
-```powershell
-python -m venv "$env:LOCALAPPDATA\TotalTrainTool\venv"
-& "$env:LOCALAPPDATA\TotalTrainTool\venv\Scripts\Activate.ps1"
-python -m pip install --upgrade pip
-pip install -r requirements.txt
-python app.py
-```
-
-### 4. DCS52 USB serial driver check
-```powershell
-Get-PnpDevice -Class Ports -Status OK | Format-Table FriendlyName, Status
-```
-(or **Device Manager → Ports (COM & LPT)**).
-
-### 5. Optional: JMRI and Java (only for `LocoNetOverTcp` mode)
-1. Open **JMRI** (Java 11 or 17) **before** starting TotalTrainTool if JMRI should own the DCS52 USB port. If TotalTrainTool starts first it keeps looking for JMRI's servers for 5 minutes.
-2. **LocoNet → Start LocoNetOverTcp Server** (default TCP port `1234`).
-3. In TotalTrainTool **Setup**, choose **JMRI LocoNetOverTcp (TCP Socket)** at `127.0.0.1:1234`.
-4. For roster sync, enable JMRI's web server (default port `12080`).
+1. **Install Python 3.10+:**
+   ```powershell
+   winget install -e --id Python.Python.3.12
+   ```
+   or download the 64-bit installer from [python.org/downloads](https://www.python.org/downloads/) with **"Add python.exe to PATH"** checked.
+2. **Install Python supporting libraries** (`nicegui>=2.0.0`, `pyserial>=3.5`, `pystray`, `pillow`):
+   * **Automatic:** double-click **`Run_TotalTrainTool.bat`** (creates `%LOCALAPPDATA%\TotalTrainTool\venv`, installs `requirements.txt`, and launches `app.py`).
+   * **Manual (PowerShell):**
+     ```powershell
+     python -m venv "$env:LOCALAPPDATA\TotalTrainTool\venv"
+     & "$env:LOCALAPPDATA\TotalTrainTool\venv\Scripts\Activate.ps1"
+     python -m pip install --upgrade pip
+     pip install -r requirements.txt
+     python app.py
+     ```
+3. **Build the standalone Windows folder (`TotalTrainTool.exe` + `_internal\`) locally with PyInstaller (optional):**
+   ```powershell
+   pip install pyinstaller
+   pyinstaller --onedir --name TotalTrainTool --collect-all nicegui --hidden-import _secrets --collect-submodules pystray --clean app.py
+   ```
