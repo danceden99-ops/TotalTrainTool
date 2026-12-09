@@ -106,7 +106,7 @@ class UpdaterTests(unittest.TestCase):
             cur.write_bytes(b"MZold")
             new.write_bytes(b"MZnew")
 
-            with patch("subprocess.Popen") as mock_popen:
+            with patch("subprocess.Popen", return_value=type("P", (), {"pid": 9999})()) as mock_popen:
                 ok, msg = updater.launch_self_update_and_restart(new, current_exe_path=cur, pid=12345)
             self.assertTrue(ok)
             self.assertIn("TotalTrainTool.exe", msg)
@@ -116,6 +116,7 @@ class UpdaterTests(unittest.TestCase):
             self.assertTrue(bat_path.exists())
             script = bat_path.read_text(encoding="utf-8")
             self.assertIn("set PID=12345", script)
+            self.assertIn("set LOG_FILE=", script)
             self.assertIn("ping -n 2 127.0.0.1", script)
             self.assertIn(":moveloop", script)
             self.assertIn("move /Y", script)

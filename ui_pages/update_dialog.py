@@ -1,5 +1,6 @@
 """Check for Updates dialog: scans GitHub Releases, downloads selected .exe, and restarts keeping settings."""
 import asyncio
+import logging
 import os
 import sys
 from pathlib import Path
@@ -16,6 +17,16 @@ from updater import (
     launch_self_update_and_restart,
 )
 from version import __version__
+
+log = logging.getLogger("totaltraintool")
+
+
+def _flush_logs() -> None:
+    for h in log.handlers:
+        try:
+            h.flush()
+        except Exception:
+            pass
 
 
 def build(app_state):
@@ -125,16 +136,28 @@ def build(app_state):
                 else:
                     dest = APP_DIR / "dist" / f"TotalTrainTool_{rel['tag_name']}.exe"
 
+                log.info(
+                    "UPDATE download start: current=v%s target=%s frozen=%s sys_exe=%s dest=%s",
+                    __version__, rel["tag_name"], is_frozen_exe(), sys.executable, dest,
+                )
                 await asyncio.to_thread(download_release_exe, rel["asset_url"], dest)
+                log.info(
+                    "UPDATE download complete: dest=%s size=%s bytes",
+                    dest, dest.stat().st_size if dest.exists() else 0,
+                )
 
                 if is_frozen_exe():
                     app_state.stop_capture()
-                    ok, msg = launch_self_update_and_restart(dest)
+                    ok, msg = launch_self_update_and_restart(dest, log_dir=app_state._log_dir())
+                    log.info("UPDATE self-restart result: ok=%s msg=%s", ok, msg)
+                    _flush_logs()
                     if ok:
                         status_lbl.set_text(f"{msg} Restarting now...")
                         ui.notify(f"Updating to {rel['tag_name']} and restarting...", type="positive")
 
                         def _exit_soon() -> None:
+                            log.info("UPDATE exiting process pid=%s for replacement", os.getpid())
+                            _flush_logs()
                             try:
                                 app.shutdown()
                             except Exception:
@@ -145,9 +168,12 @@ def build(app_state):
                         return
                     status_lbl.set_text(msg)
                 else:
+                    _flush_logs()
                     status_lbl.set_text(f"Downloaded {rel['tag_name']} to {dest}")
                     ui.notify(f"Downloaded {rel['tag_name']} to {dest}", type="positive")
             except Exception as exc:
+                log.exception("UPDATE failed")
+                _flush_logs()
                 status_lbl.set_text(f"Download/update failed: {exc}")
                 ui.notify(f"Update failed: {exc}", type="negative")
             finally:

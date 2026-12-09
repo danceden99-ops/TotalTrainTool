@@ -1,5 +1,6 @@
 """Scan GitHub Releases for TotalTrainTool, download selected .exe, and restart in-place keeping settings."""
 import json
+import logging
 import os
 import re
 import subprocess
@@ -11,6 +12,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from version import __version__
+
+log = logging.getLogger("totaltraintool")
 
 GITHUB_RELEASES_URL = "https://api.github.com/repos/danceden99-ops/TotalTrainTool/releases?per_page=20"
 EXE_ASSET_NAME = "TotalTrainTool.exe"
@@ -135,9 +138,15 @@ def download_release_exe(
         raise
 
 
-def build_restart_batch_script(new_exe: Path, current_exe: Path, pid: int) -> str:
-    """Return a Windows batch script that waits for pid, replaces current_exe, and relaunches it."""
+def build_restart_batch_script(
+    new_exe: Path,
+    current_exe: Path,
+    pid: int,
+    log_file: Optional[Path] = None,
+) -> str:
+    """Return a Windows batch script that waits for pid, replaces current_exe, logs progress, and relaunches it."""
     app_dir = current_exe.parent
+    upd_log = log_file or (app_dir / "logs" / "updater.log")
     return (
         "@echo off\r\n"
         "setlocal\r\n"
@@ -145,6 +154,9 @@ def build_restart_batch_script(new_exe: Path, current_exe: Path, pid: int) -> st
         f'set NEW_EXE="{new_exe}"\r\n'
         f'set CUR_EXE="{current_exe}"\r\n'
         f'set APP_DIR="{app_dir}"\r\n'
+        f'set LOG_FILE="{upd_log}"\r\n'
+        f'if not exist "{upd_log.parent}" mkdir "{upd_log.parent}" >NUL 2>&1\r\n'
+        'echo [%DATE% %TIME%] Updater started: PID=%PID% NEW=%NEW_EXE% CUR=%CUR_EXE% >> %LOG_FILE%\r\n'
         "set /a TRIES=0\r\n"
         ":waitloop\r\n"
         'tasklist /FI "PID eq %PID%" 2>NUL | find /I "%PID%" >NUL\r\n'
@@ -155,18 +167,25 @@ def build_restart_batch_script(new_exe: Path, current_exe: Path, pid: int) -> st
         "        goto waitloop\r\n"
         "    )\r\n"
         ")\r\n"
+        'echo [%DATE% %TIME%] Wait loop finished after %TRIES% tries >> %LOG_FILE%\r\n'
+        'tasklist /FI "IMAGENAME eq TotalTrainTool.exe" >> %LOG_FILE% 2>&1\r\n'
         "set /a MTRIES=0\r\n"
         ":moveloop\r\n"
-        "move /Y %NEW_EXE% %CUR_EXE% >NUL 2>&1\r\n"
+        "move /Y %NEW_EXE% %CUR_EXE% >> %LOG_FILE% 2>&1\r\n"
         "if errorlevel 1 (\r\n"
         "    set /a MTRIES+=1\r\n"
+        '    echo [%DATE% %TIME%] move attempt %MTRIES% failed >> %LOG_FILE%\r\n'
         "    if %MTRIES% LSS 30 (\r\n"
         "        ping -n 2 127.0.0.1 >NUL\r\n"
         "        goto moveloop\r\n"
         "    )\r\n"
+        '    echo [%DATE% %TIME%] ERROR: Failed to replace %CUR_EXE% after %MTRIES% attempts >> %LOG_FILE%\r\n'
+        '    tasklist /FI "IMAGENAME eq TotalTrainTool.exe" >> %LOG_FILE% 2>&1\r\n'
         "    exit /b 1\r\n"
         ")\r\n"
+        'echo [%DATE% %TIME%] Replaced %CUR_EXE% on attempt %MTRIES%; launching... >> %LOG_FILE%\r\n'
         'start "" /D %APP_DIR% %CUR_EXE%\r\n'
+        'echo [%DATE% %TIME%] Relaunch issued (errorlevel=%ERRORLEVEL%) >> %LOG_FILE%\r\n'
         'del "%~f0" >NUL 2>&1\r\n'
     )
 
@@ -175,6 +194,7 @@ def launch_self_update_and_restart(
     new_exe_path: Path,
     current_exe_path: Optional[Path] = None,
     pid: Optional[int] = None,
+    log_dir: Optional[Path] = None,
 ) -> Tuple[bool, str]:
     """Spawn a detached Windows batch helper to swap the .exe and relaunch with existing settings."""
     if not is_frozen_exe() and current_exe_path is None:
@@ -182,18 +202,27 @@ def launch_self_update_and_restart(
 
     cur_exe = (current_exe_path or Path(sys.executable)).resolve()
     proc_pid = pid if pid is not None else os.getpid()
-    script = build_restart_batch_script(new_exe_path.resolve(), cur_exe, proc_pid)
+    ppid = os.getppid() if hasattr(os, "getppid") else 0
+    upd_log = (log_dir / "updater.log") if log_dir else (cur_exe.parent / "logs" / "updater.log")
+    script = build_restart_batch_script(new_exe_path.resolve(), cur_exe, proc_pid, log_file=upd_log)
 
     bat_path = Path(tempfile.gettempdir()) / f"ttt_update_{proc_pid}.bat"
     bat_path.write_text(script, encoding="utf-8")
+
+    log.info(
+        "UPDATE launch batch: pid=%s ppid=%s cur_exe=%s new_exe=%s bat=%s upd_log=%s",
+        proc_pid, ppid, cur_exe, new_exe_path.resolve(), bat_path, upd_log,
+    )
 
     flags = (
         getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
         | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
     )
-    subprocess.Popen(
+    proc = subprocess.Popen(
         ["cmd.exe", "/c", str(bat_path)],
+        cwd=str(bat_path.parent),
         creationflags=flags,
         close_fds=True,
     )
+    log.info("UPDATE batch spawned: cmd_pid=%s", proc.pid)
     return True, f"Updater launched; restarting {cur_exe.name}..."
