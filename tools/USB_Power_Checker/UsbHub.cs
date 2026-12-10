@@ -17,6 +17,12 @@ public sealed class UsbHub
     public string Name { get; init; } = "";
     public string HubType { get; init; } = "";
     public string Status { get; init; } = "";
+
+    /// <summary>
+    /// Unique, human-readable name: numbered when several hubs share a name, with the USB ID for non-root hubs,
+    /// e.g. "USB Root Hub (USB 3.0) #2" or "Generic USB Hub #1 (0424:2514)". Set by UsbHubScanner.
+    /// </summary>
+    public string Label { get; set; } = "";
     public PowerOffState PowerOff { get; set; } = PowerOffState.NotSupported;
 
     /// <summary>Train equipment plugged in on or below this hub (filled in by TrainDeviceScanner).</summary>

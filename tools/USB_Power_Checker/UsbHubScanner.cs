@@ -59,11 +59,34 @@ public static class UsbHubScanner
             }
         }
 
-        return hubs
+        List<UsbHub> sorted = hubs
             .OrderBy(h => h.HubType == "Root Hub" ? 0 : 1)
             .ThenBy(h => h.Name, StringComparer.OrdinalIgnoreCase)
             .ThenBy(h => h.DeviceId, StringComparer.OrdinalIgnoreCase)
             .ToList();
+        AssignLabels(sorted);
+        return sorted;
+    }
+
+    private static readonly Regex VidPid = new(@"^USB\\VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    /// <summary>Hubs often share a name (three "USB Root Hub (USB 3.0)"), so number them and add the USB ID.</summary>
+    private static void AssignLabels(List<UsbHub> sorted)
+    {
+        foreach (var group in sorted.GroupBy(h => h.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            int total = group.Count();
+            int n = 0;
+            foreach (UsbHub hub in group)
+            {
+                n++;
+                string label = total > 1 ? $"{hub.Name} #{n}" : hub.Name;
+                Match m = VidPid.Match(hub.DeviceId);
+                if (m.Success)
+                    label += $" ({m.Groups[1].Value.ToUpperInvariant()}:{m.Groups[2].Value.ToUpperInvariant()})";
+                hub.Label = label;
+            }
+        }
     }
 
     /// <summary>Sets the "allow the computer to turn off this device" checkbox. Returns null on success, else an error text.</summary>

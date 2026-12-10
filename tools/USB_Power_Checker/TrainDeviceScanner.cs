@@ -44,7 +44,7 @@ public sealed class TrainDevice
 
     public string ChainText => HubChain.Count == 0
         ? "(hub not identified)"
-        : string.Join("  >  ", HubChain.Select(h => h.Name));
+        : string.Join("  >  ", HubChain.Select(h => h.Label));
 }
 
 /// <summary>
