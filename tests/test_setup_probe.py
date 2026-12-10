@@ -267,5 +267,58 @@ class WiThrottleProbeTests(unittest.TestCase):
         self.assertIn("local_files=1", line)
 
 
+class ProbeAllDefaultPortTests(unittest.TestCase):
+    """probe_all tries the port JMRI's files name, then JMRI's default, so a misread file cannot hide a server."""
+
+    def run_probe_all(self, ports, answering):
+        import jmri_info
+        info = jmri_info.JmriInfo(installed=True, profile_found=True)
+        info.ports = dict(ports)
+
+        def l2(host, port, timeout=0.8):
+            return (True, "Verified") if ("l2", port) in answering else (False, "Not listening")
+
+        def wt(host, port=12090, **kw):
+            if host == "127.0.0.1" and ("l3", port) in answering:
+                return {"ok": True, "listening": True, "msg": "Verified WiThrottle server"}
+            return {"ok": False, "listening": False, "msg": "Not listening"}
+
+        def web(url, timeout=1.0):
+            port = int(url.split(":")[2].split("/")[0])
+            return (True, 2, "Reachable (2 locos)") if ("web", port) in answering else (False, 0, "refused")
+
+        with patch.object(jmri_info, "scan", return_value=info), \
+             patch.object(setup_probe, "probe_com_ports", return_value=[]), \
+             patch.object(setup_probe, "probe_loconet_over_tcp", side_effect=l2), \
+             patch.object(setup_probe, "probe_withrottle", side_effect=wt), \
+             patch.object(setup_probe, "probe_jmri_web_roster", side_effect=web), \
+             patch.object(setup_probe, "autodetect_roster_paths", return_value=[]), \
+             patch.object(setup_probe, "probe_wifi_networks", return_value={}), \
+             patch.object(setup_probe, "check_firewall_rule_exists", return_value=False):
+            return setup_probe.probe_all()
+
+    def test_default_ports_are_found_when_files_name_other_ports(self) -> None:
+        res = self.run_probe_all({"loconet_tcp": 1300, "withrottle": 12300, "web": 12380},
+                                 {("l2", 1234), ("l3", 12090), ("web", 12080)})
+        self.assertTrue(res["jmri_tcp"]["ok"] and res["jmri_wt"]["ok"] and res["web_roster"]["ok"])
+        self.assertEqual((res["jmri_tcp"]["port"], res["jmri_wt"]["port"], res["web_roster"]["port"]), (1234, 12090, 12080))
+        self.assertTrue(res["web_roster"]["url"].endswith(":12080/json/roster"))
+
+    def test_configured_port_wins_when_it_answers(self) -> None:
+        res = self.run_probe_all({"loconet_tcp": 1300, "withrottle": 12300, "web": 12380},
+                                 {("l2", 1300), ("l2", 1234), ("l3", 12300), ("web", 12380)})
+        self.assertEqual((res["jmri_tcp"]["port"], res["jmri_wt"]["port"], res["web_roster"]["port"]), (1300, 12300, 12380))
+
+    def test_nothing_answering_reports_the_configured_ports(self) -> None:
+        res = self.run_probe_all({"loconet_tcp": 1300, "withrottle": 12300, "web": 12380}, set())
+        self.assertFalse(res["jmri_tcp"]["ok"] or res["jmri_wt"]["ok"] or res["web_roster"]["ok"])
+        self.assertEqual((res["jmri_tcp"]["port"], res["jmri_wt"]["port"], res["web_roster"]["port"]), (1300, 12300, 12380))
+
+    def test_default_ports_probed_once_when_files_agree(self) -> None:
+        import setup_probe as sp
+        self.assertEqual(sp._ports_to_try(1234, 1234), [1234])
+        self.assertEqual(sp._ports_to_try(1300, 1234), [1300, 1234])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,16 +1,20 @@
 """Read-only look at a JMRI installation on this PC, so the setup wizard can advise the user.
 
-Reads only: whether JMRI is installed, the active profile folder, the ports of the LocoNetOverTcp / WiThrottle / web
+Reads only: whether JMRI is installed, the profile JMRI used last, the ports of the LocoNetOverTcp / WiThrottle / web
 servers, which of those servers JMRI starts by itself, the kind of LocoNet connection JMRI uses, and how many
 locomotives its roster holds. Never writes to JMRI's files and never contacts JMRI (the wizard's port probes do that).
+Files are only ever opened for reading, and every parser tolerates files it does not understand.
 Nothing here is ever logged except status words and counts: no folder names, user names or addresses.
 """
 import os
 import re
 import xml.etree.ElementTree as ET
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+
+from wizard_log import redact_text
 
 DEFAULT_PORTS = {"loconet_tcp": 1234, "withrottle": 12090, "web": 12080}
 PROGRAM_MARKERS = ("DecoderPro.exe", "PanelPro.exe", "DecoderPro.bat", "PanelPro.bat", "jmri.jar")
@@ -29,7 +33,9 @@ class JmriInfo:
     profile_found: bool = False
     program_dir: str = ""              # for display in the wizard only; never logged
     profile_dir: str = ""              # likewise
+    profile_source: str = ""           # "last-used" (JMRI's own record) | "newest" (best guess) | "" (none found)
     ports: Dict[str, int] = field(default_factory=lambda: dict(DEFAULT_PORTS))
+    port_sources: Dict[str, str] = field(default_factory=lambda: {k: "default" for k in DEFAULT_PORTS})  # where each port came from
     configured: Dict[str, bool] = field(default_factory=lambda: {k: False for k in DEFAULT_PORTS})
     connection_kind: str = "unknown"   # simulator | hardware | network | other | none | unknown
     connection_disabled: bool = False
@@ -53,14 +59,41 @@ class Advice:
 
 
 # ----------------------------------------------------------------------------- finding JMRI
-def _program_candidates(env: Optional[dict] = None) -> List[Path]:
+def _natural_key(name: str):
+    """'JMRI 5.10' sorts after 'JMRI 5.9': digits compare as numbers."""
+    return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", name)]
+
+
+def _program_candidates(env: Optional[Mapping[str, str]] = None) -> List[Path]:
+    """Where a Windows JMRI install may be: the JMRI_HOME variable, then Program Files (both kinds), then the per-user
+    programs folder. JMRI's installer may put the program straight in a 'JMRI' folder or in a versioned folder inside
+    it ('JMRI\\JMRI 5.x'), so both are listed, the newest version first."""
     e = os.environ if env is None else env
-    out: List[Path] = []
+    bases: List[Path] = []
+    if e.get("JMRI_HOME"):
+        bases.append(Path(e["JMRI_HOME"]))
     for key, default in (("ProgramFiles", r"C:\Program Files"), ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
                          ("ProgramW6432", "")):
         base = e.get(key) or default
         if base:
-            out.append(Path(base) / "JMRI")
+            bases.append(Path(base) / "JMRI")
+    if e.get("LOCALAPPDATA"):
+        bases.append(Path(e["LOCALAPPDATA"]) / "Programs" / "JMRI")
+    out: List[Path] = []
+    seen = set()
+    for b in bases:
+        found = [b]
+        try:
+            if b.is_dir():
+                subs = [c for c in b.iterdir() if c.is_dir() and c.name.lower().startswith("jmri")]
+                found += sorted(subs, key=lambda c: _natural_key(c.name), reverse=True)
+        except OSError:
+            pass
+        for c in found:
+            k = os.path.normcase(os.path.normpath(str(c)))
+            if k not in seen:
+                seen.add(k)
+                out.append(c)
     return out
 
 
@@ -75,27 +108,162 @@ def find_install(candidates: Optional[Sequence[Path]] = None) -> str:
     return ""
 
 
-def _profile_bases(home: Path) -> List[Path]:
-    return [home / "JMRI", home / ".jmri", home / "Library" / "Preferences" / "JMRI"]
+# Per-application files in JMRI's settings folder. Each records which profile the application used last.
+APP_CONFIG_GLOBS = ("*ProConfig*.properties",)
 
 
-def find_profile(home: Optional[Path] = None) -> str:
-    """The profile folder JMRI used most recently (newest profile.properties), or ''."""
+def _profile_bases(home: Path, env: Optional[Mapping[str, str]] = None) -> List[Path]:
+    """Folders JMRI keeps its profiles (and per-user settings) in. JMRI_PREFSDIR and JMRI_USERHOME are the variables
+    JMRI itself honours to move them (JMRI_PREFSDIR wins); then the usual per-user places."""
+    e = os.environ if env is None else env
+    out: List[Path] = []
+    if e.get("JMRI_PREFSDIR"):
+        out.append(Path(e["JMRI_PREFSDIR"]))
+    for root in ([Path(e["JMRI_USERHOME"])] if e.get("JMRI_USERHOME") else []) + [home]:
+        out += [root / "JMRI", root / ".jmri", root / "Library" / "Preferences" / "JMRI"]
+    uniq: List[Path] = []
+    for b in out:
+        if b not in uniq:
+            uniq.append(b)
+    return uniq
+
+
+def _is_profile(d: Path) -> bool:
+    return (d / "profile" / "profile.properties").is_file()
+
+
+def _profiles_xml_dirs(base: Path) -> List[Path]:
+    """Folders named in the settings folder's profiles.xml. Its exact layout is not documented, so every 'path'
+    attribute and every <path> element is taken: each is either a profile folder or a folder that holds profiles."""
+    text = _read(base / "profiles.xml")
+    if not text:
+        return []
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return []
+    out: List[Path] = []
+    for el in root.iter():
+        for v in (el.get("path"), (el.text or "").strip() if _local(el.tag) == "path" else ""):
+            if v and len(v) < 520:
+                out.append(Path(v))
+    return out
+
+
+def list_profiles(home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None) -> List[Path]:
+    """Every JMRI profile folder found in the settings folders and in the folders profiles.xml names."""
     h = home if home is not None else Path(os.path.expanduser("~"))
-    best, best_t = "", -1.0
-    for base in _profile_bases(h):
+    out: List[Path] = []
+    seen = set()
+
+    def add(d: Path) -> None:
+        k = os.path.normcase(os.path.normpath(str(d)))
+        if k not in seen:
+            seen.add(k)
+            out.append(d)
+
+    bases = _profile_bases(h, env)
+    extra: List[Path] = []
+    for base in bases:
+        try:
+            extra += _profiles_xml_dirs(base)
+        except OSError:
+            continue
+    for base in bases + extra:
         try:
             if not base.is_dir():
                 continue
+            if _is_profile(base):
+                add(base)
+                continue
             for child in base.iterdir():
-                props = child / "profile" / "profile.properties"
-                if props.is_file():
-                    t = props.stat().st_mtime
-                    if t > best_t:
-                        best, best_t = str(child), t
+                if _is_profile(child):
+                    add(child)
         except OSError:
             continue
-    return best
+    return out
+
+
+def _match_kind(value: str, profile: Path) -> str:
+    """How a settings value names a profile: folder-name | folder-name-no-ext | full-path | identity | '' (no match).
+    The identity is the 'Name.1a2b3c4d' form, taken from any value in the profile's own profile.properties."""
+    v = value.strip().lower()
+    if not v:
+        return ""
+    name = profile.name.lower()
+    if v == name:
+        return "folder-name"
+    if name.endswith(".jmri") and v == name[:-5]:
+        return "folder-name-no-ext"
+    if v == str(profile).lower():
+        return "full-path"
+    for pv in parse_properties(_read(profile / "profile" / "profile.properties")).values():
+        pv = pv.strip()
+        if re.fullmatch(r".+\.[0-9a-fA-F]{8}", pv) and pv.lower() == v:
+            return "identity"
+    return ""
+
+
+def _app_config_files(home: Path, env: Optional[Mapping[str, str]]) -> List[Path]:
+    """JMRI's per-application settings files, most recently written first."""
+    files: List[Path] = []
+    for base in _profile_bases(home, env):
+        try:
+            if base.is_dir():
+                for g in APP_CONFIG_GLOBS:
+                    files += [f for f in base.glob(g) if f.is_file()]
+        except OSError:
+            continue
+    try:
+        files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+    except OSError:
+        return []
+    return files
+
+
+def last_used_details(profiles: Sequence[Path], home: Optional[Path] = None,
+                      env: Optional[Mapping[str, str]] = None) -> Optional[Tuple[Path, Path, str, str]]:
+    """(profile, settings file, key, how the value matched) for the profile JMRI's applications record as last used,
+    or None. The most recently written settings file that names a profile decides; the key names are not documented,
+    so any value that names a profile counts."""
+    h = home if home is not None else Path(os.path.expanduser("~"))
+    for f in _app_config_files(h, env):
+        for key, value in parse_properties(_read(f, 64 * 1024)).items():
+            for prof in profiles:
+                kind = _match_kind(value, prof)
+                if kind:
+                    return prof, f, key, kind
+    return None
+
+
+def last_used_profile(profiles: Sequence[Path], home: Optional[Path] = None,
+                      env: Optional[Mapping[str, str]] = None) -> Optional[Path]:
+    """The profile JMRI's applications record as last used, or None."""
+    d = last_used_details(profiles, home, env)
+    return d[0] if d else None
+
+
+def locate_profile(home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None) -> Tuple[str, str]:
+    """(profile folder, how it was chosen): the profile JMRI used last if its own files say so, otherwise the profile
+    written most recently, otherwise ('', '')."""
+    h = home if home is not None else Path(os.path.expanduser("~"))
+    profiles = list_profiles(h, env)
+    if not profiles:
+        return "", ""
+    used = last_used_profile(profiles, h, env)
+    if used is not None:
+        return str(used), "last-used"
+    def written(p: Path) -> float:
+        try:
+            return (p / "profile" / "profile.properties").stat().st_mtime
+        except OSError:
+            return -1.0
+    return str(max(profiles, key=written)), "newest"
+
+
+def find_profile(home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None) -> str:
+    """The folder of the profile JMRI used most recently, or ''."""
+    return locate_profile(home, env)[0]
 
 
 # ----------------------------------------------------------------------------- reading the profile
@@ -193,11 +361,16 @@ def read_profile(profile_dir: str) -> JmriInfo:
     props = parse_properties(_read(prof / "profile" / "profile.properties"))
     info.ports["loconet_tcp"] = _int(props.get("jmri-jmrix-loconet-loconetovertcp.port"), DEFAULT_PORTS["loconet_tcp"])
     info.ports["web"] = _int(props.get("jmri-web-server.port"), DEFAULT_PORTS["web"])
+    if "jmri-jmrix-loconet-loconetovertcp.port" in props:
+        info.port_sources["loconet_tcp"] = "profile.properties:jmri-jmrix-loconet-loconetovertcp.port"
+    if "jmri-web-server.port" in props:
+        info.port_sources["web"] = "profile.properties:jmri-web-server.port"
     wt = _read(prof / "throttle" / "WiThrottlePreferences.xml")
     if wt:
         m = re.search(r'getPort="(\d+)"', wt)
         if m:
             info.ports["withrottle"] = _int(m.group(1), DEFAULT_PORTS["withrottle"])
+            info.port_sources["withrottle"] = "throttle/WiThrottlePreferences.xml:getPort"
     started, kind, disabled = _read_profile_xml(prof)
     for k, v in started.items():
         info.configured[k] = v
@@ -213,14 +386,16 @@ def read_profile(profile_dir: str) -> JmriInfo:
     return info
 
 
-def scan(home: Optional[Path] = None, program_dirs: Optional[Sequence[Path]] = None) -> JmriInfo:
+def scan(home: Optional[Path] = None, program_dirs: Optional[Sequence[Path]] = None,
+         env: Optional[Mapping[str, str]] = None) -> JmriInfo:
     """Find JMRI and read its settings. Never raises."""
     try:
-        program = find_install(program_dirs)
-        profile = find_profile(home)
+        program = find_install(program_dirs if program_dirs is not None else _program_candidates(env))
+        profile, source = locate_profile(home, env)
         info = read_profile(profile)
         info.installed = bool(program)
         info.program_dir = program
+        info.profile_source = source
         return info
     except Exception:
         return JmriInfo()
@@ -242,8 +417,9 @@ def advice_log_line(items: List[Advice]) -> str:
 
 def log_summary(info: JmriInfo) -> str:
     """One privacy-safe line: status words and counts only."""
-    return ("JMRI SCAN: installed=%s profile=%s servers_started_by_jmri=%s ports=%d/%d/%d jmri_connection=%s%s roster_locos=%s"
+    return ("JMRI SCAN: installed=%s profile=%s%s servers_started_by_jmri=%s ports=%d/%d/%d jmri_connection=%s%s roster_locos=%s"
             % ("yes" if info.installed else "no", "found" if info.profile_found else "not-found",
+               "(%s)" % info.profile_source if info.profile_source else "",
                ",".join(info.servers_configured) or "none",
                info.ports["loconet_tcp"], info.ports["withrottle"], info.ports["web"], info.connection_kind,
                "(disabled)" if info.connection_disabled else "",
@@ -340,3 +516,373 @@ def build_advice(info: JmriInfo, probe: Dict[str, object]) -> List[Advice]:
         out.append(Advice("roster", "warn", f"JMRI is set to start its web server (port {ports['web']}) but it is not "
                                             "answering, so the roster cannot be synced from it yet.", code="web_configured_not_answering"))
     return out
+
+
+# ----------------------------------------------------------------------------- preferred setup check
+# The preferred setup: JMRI holds the Digitrax USB port and serves Layer 2 (LocoNetOverTcp), Layer 3 (WiThrottle) and
+# the roster (web server) on its default ports; TotalTrainTool only reads from those services.
+@dataclass
+class ServiceStatus:
+    key: str       # l2 | l3 | roster
+    label: str     # shown to the user
+    port: int
+    state: str     # ok | empty (roster answers but holds no locomotives) | not_answering | not_enabled | no_jmri
+    detail: str    # what is working or not, and what to do about it
+    code: str = ""  # fixed word for the program log
+
+    @property
+    def working(self) -> bool:
+        return self.state == "ok"
+
+
+@dataclass
+class PreferredSetup:
+    services: List[ServiceStatus]
+    jmri_present: bool = False
+    jmri_running: bool = False     # at least one of JMRI's servers answered
+
+    @property
+    def all_ok(self) -> bool:
+        return bool(self.services) and all(s.working for s in self.services)
+
+    @property
+    def working(self) -> List[ServiceStatus]:
+        return [s for s in self.services if s.working]
+
+    @property
+    def failing(self) -> List[ServiceStatus]:
+        return [s for s in self.services if not s.working]
+
+    def get(self, key: str) -> Optional[ServiceStatus]:
+        return next((s for s in self.services if s.key == key), None)
+
+
+# Menu paths and start-up actions are the ones in doc/JMRI DecoderPro Setup Guide for TotalTrainTool.pdf.
+HOW_TO_ENABLE = {
+    "l2": "In JMRI choose LocoNet > Start LocoNetOverTCP Server to try it now. To make it start every time, open Edit > "
+          "Preferences > Start Up, click Add > Perform action..., choose Start LocoNetOverTCP Server, Save and restart JMRI.",
+    "l3": "In JMRI choose Tools > Throttles > Start WiThrottle to try it now. To make it start every time, open Edit > "
+          "Preferences > Start Up, click Add > Perform action..., choose Start WiThrottle Server, Save and restart JMRI.",
+    "roster": "In JMRI choose Tools > Start JMRI Web Server to try it now. To make it start every time, open Edit > "
+              "Preferences > Start Up, click Add > Perform action..., choose Start Web Server, Save and restart JMRI.",
+}
+_SERVICES = (("l2", "loconet_tcp", "jmri_tcp", "Layer 2: JMRI LocoNetOverTcp server"),
+             ("l3", "withrottle", "jmri_wt", "Layer 3: JMRI WiThrottle server"),
+             ("roster", "web", "web_roster", "Roster: JMRI web server"))
+
+
+def preferred_setup_status(info: JmriInfo, probe: Mapping[str, object]) -> PreferredSetup:
+    """What works and what does not, for the preferred setup. `probe` is setup_probe.probe_all()'s result: a service
+    counts as working only if it answered the wizard's own passive check, whatever the JMRI files say."""
+    services: List[ServiceStatus] = []
+    for key, pkey, probe_key, label in _SERVICES:
+        p = probe.get(probe_key) or {}
+        port = int(p.get("port") or info.ports.get(pkey) or DEFAULT_PORTS[pkey])      # type: ignore[union-attr]
+        up = bool(p.get("ok"))                                                          # type: ignore[union-attr]
+        if up and key == "roster" and not p.get("count"):                              # type: ignore[union-attr]
+            state, code = "empty", "roster_empty"
+            detail = (f"Answering on port {port}, but JMRI's roster has no locomotives yet. Add your locomotives in "
+                      "JMRI (DecoderPro), or use a roster file instead.")
+        elif up:
+            state, code = "ok", f"{key}_ok"
+            detail = f"Working (port {port})."
+            if key == "roster":
+                n = int(p.get("count") or 0)                                            # type: ignore[union-attr]
+                detail = f"Working (port {port}, {n} locomotive{'' if n == 1 else 's'})."
+        elif not info.present:
+            state, code = "no_jmri", f"{key}_no_jmri"
+            detail = ("Not answering, and JMRI was not found on this PC. If JMRI is installed somewhere unusual, "
+                      "start it and press Re-scan. " + HOW_TO_ENABLE[key])
+        elif info.configured.get(pkey):
+            state, code = "not_answering", f"{key}_not_answering"
+            detail = (f"JMRI is set to start this on port {port} but it is not answering. Start JMRI, wait for it to "
+                      "finish starting, then press Re-scan.")
+        else:
+            state, code = "not_enabled", f"{key}_not_enabled"
+            detail = f"Not answering on port {port}, and JMRI is not set to start it. " + HOW_TO_ENABLE[key]
+        services.append(ServiceStatus(key, label, port, state, detail, code))
+    return PreferredSetup(services, jmri_present=info.present, jmri_running=any(s.working or s.state == "empty" for s in services))
+
+
+@dataclass
+class DirectAttachPlan:
+    """What 'continue without JMRI's services' would set. None means leave that choice as the scan chose it."""
+    l2_mode: Optional[str] = None       # "direct_usb"
+    l3_choice: Optional[str] = None     # "lnwi"
+    notes: List[str] = field(default_factory=list)
+
+
+def direct_attach_plan(status: PreferredSetup, probe: Mapping[str, object]) -> DirectAttachPlan:
+    """The alternate setup, for only the layers JMRI is not serving: Layer 2 straight from the DCS52's USB port, Layer 3
+    from the Digitrax LNWI over Wi-Fi. The roster has no direct alternative (a roster file is used if one was found)."""
+    plan = DirectAttachPlan()
+    l2, l3, ro = status.get("l2"), status.get("l3"), status.get("roster")
+    if l2 is not None and not l2.working:
+        ports = [p for p in (probe.get("com_ports") or []) if p.get("is_digitrax")]       # type: ignore[union-attr]
+        free = [p for p in ports if p.get("accessible")]
+        if free:
+            plan.l2_mode = "direct_usb"
+            plan.notes.append("Layer 2: read the DCS52 directly through its USB port (%s). Close JMRI first: "
+                              "only one program can use the port." % free[0].get("device", "COM port"))
+        elif ports:
+            plan.notes.append("Layer 2: the Digitrax USB port is already in use, probably by JMRI, so TotalTrainTool "
+                              "cannot open it. Close JMRI, or turn on JMRI's LocoNetOverTCP server and use that instead.")
+        else:
+            plan.notes.append("Layer 2: no Digitrax USB port was found. Plug the DCS52 in with its USB cable "
+                              "and press Re-scan.")
+    if l3 is not None and not l3.working:
+        plan.l3_choice = "lnwi"
+        if (probe.get("lnwi") or {}).get("ok"):                                           # type: ignore[union-attr]
+            plan.notes.append("Layer 3: the Digitrax LNWI answered at 192.168.7.1:12090 and will be used.")
+        else:
+            plan.notes.append("Layer 3: the Digitrax LNWI (192.168.7.1:12090) did not answer. Join this PC to the LNWI's "
+                              "Wi-Fi in the Layer 3 step. If this PC has a single Wi-Fi adapter and no Ethernet, that "
+                              "disconnects it from your home network and the Internet until you switch back.")
+    if ro is not None and not ro.working:
+        plan.notes.append("Roster: there is no direct alternative. A JMRI roster file on this PC is used if one was "
+                          "found, otherwise locomotives show by address only. You can add the roster later in Setup.")
+    return plan
+
+
+def preferred_log_line(status: PreferredSetup, choice: str = "") -> str:
+    """One privacy-safe line: fixed state words only."""
+    states = " ".join("%s=%s" % (s.key, s.state) for s in status.services)
+    return "PREFERRED SETUP: %s all_ok=%s%s" % (states, "yes" if status.all_ok else "no",
+                                                 (" choice=" + choice) if choice else "")
+
+
+# ----------------------------------------------------------------------------- structure report for the program log
+# A shareable picture of what JMRI's folders and files look like on this PC, so the detection above can be checked
+# against a real install. Names and structure only: file and folder names JMRI makes, XML element and attribute names,
+# property keys. Values are shown only when they are a number or yes/no (ports, switches) or a JMRI class name. Profile
+# and node folders are masked, unknown files in the preferences folder are shown by extension only, and this PC's
+# folders and the Windows user and PC names are replaced. Read-only; never raises.
+DIAG_MAX_LINES = 170
+DIAG_MAX_LINE = 700
+_VALUE_OK = re.compile(r"^(?:true|false|yes|no|\d{1,6}|(?:preference|profile|program|home|scripts):)$", re.I)
+_PLAIN_ATTR = re.compile(r"^[A-Za-z0-9 ._-]{1,40}$")
+# Names JMRI itself creates in its settings folder (anything else there may be a user's own file).
+_KNOWN_SETTINGS_NAMES = re.compile(
+    r"^(?:profiles\.xml|nodeIdentity\.xml|roster\.xml|decoderIndex\.xml|[A-Za-z]*ProConfig\d*\.properties|"
+    r"preferences\.xml|messages\.log(?:\.\d+)?|session\.log(?:\.\d+)?|roster|log|preferences|profile|throttle|"
+    r"programmers|resources|decoders|jython|web|cache|backup|temp|logix|jmri-[0-9a-fA-F:\-]+)$", re.I)
+_CLASS_ATTRS = {"connection": ("class", "disabled", "manufacturer", "systemPrefix"),
+                "perform": ("class", "name", "type", "enabled")}
+
+
+def _show(v: str) -> str:
+    v = (v or "").strip()
+    return v if _VALUE_OK.match(v) else "<text:%d>" % len(v)
+
+
+def _xml_report(path: Path) -> List[str]:
+    """Structure of an XML file: root, element counts, attribute names, port-like items, connection/start-up items."""
+    text = _read(path)
+    if not text:
+        return ["unreadable-or-empty" if path.is_file() else "missing"]
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError as exc:
+        return ["xml-parse-error: %s" % str(exc)[:80]]
+    counts: Counter = Counter()
+    attrs: Dict[str, set] = {}
+    hints: List[str] = []
+    items: List[str] = []
+    for el in root.iter():
+        tag = _local(el.tag)
+        counts[tag] += 1
+        attrs.setdefault(tag, set()).update(_local(k) for k in el.attrib)
+        for k, v in el.attrib.items():
+            if "port" in k.lower() and "export" not in k.lower():
+                hints.append("%s@%s=%s" % (tag, _local(k), _show(v)))
+        if "port" in tag.lower() and el.text and el.text.strip():
+            hints.append("%s=%s" % (tag, _show(el.text)))
+        if tag in _CLASS_ATTRS:
+            def one(a: str) -> str:
+                v = el.get(a) or ""
+                if a in ("class", "name"):
+                    return v.rsplit(".", 1)[-1]
+                return v if a in ("manufacturer", "systemPrefix", "type") and _PLAIN_ATTR.match(v) else _show(v)
+            vals = " ".join("%s=%s" % (a, one(a)) for a in _CLASS_ATTRS[tag] if el.get(a) is not None)
+            items.append("%s[%s]" % (tag, vals))
+    out = ["root=%s elements=%s" % (_local(root.tag), " ".join("%s*%d" % (t, n) for t, n in counts.most_common(40)))]
+    out.append("attributes=" + "; ".join("%s(%s)" % (t, ",".join(sorted(a))) for t, a in sorted(attrs.items()) if a)[:500])
+    if hints:
+        out.append("port-like=" + " ".join(hints[:20]))
+    for it in items[:25]:
+        out.append("item " + it)
+    return out
+
+
+def _props_report(path: Path, masked_values: bool = True) -> List[str]:
+    text = _read(path, 256 * 1024)
+    if not text:
+        return ["unreadable-or-empty" if path.is_file() else "missing"]
+    props = parse_properties(text)
+    out = ["%d keys" % len(props)]
+    out += ["%s=%s" % (k, _show(v)) for k, v in sorted(props.items())[:80]]
+    return out
+
+
+def _names(d: Path, mask) -> List[str]:
+    """Entry names of a folder, each passed through mask(path) -> shown name."""
+    try:
+        return sorted(mask(c) for c in d.iterdir())
+    except OSError:
+        return []
+
+
+def _diag_collect(home: Path, env: Mapping[str, str], program_dirs: Optional[Sequence[Path]]) -> List[str]:
+    out: List[str] = []
+    add = out.append
+    rp = lambda p: redact_text(str(p), home, env)           # noqa: E731
+
+    add("environment: " + " ".join("%s=%s" % (k, ("set:" + rp(env[k])) if env.get(k) else "unset")
+                                   for k in ("JMRI_HOME", "JMRI_PREFSDIR", "JMRI_USERHOME")))
+
+    # --- the program
+    cands = program_dirs if program_dirs is not None else _program_candidates(env)
+    existing = [c for c in cands if _safe_isdir(c)]
+    add("program: %d places checked, %d exist" % (len(cands), len(existing)))
+    for c in existing[:10]:
+        marks = [m for m in PROGRAM_MARKERS if _safe_isfile(c / m)]
+        add("program-place %s markers=%s" % (rp(c), ",".join(marks) or "none"))
+    chosen = find_install(cands)
+    if chosen:
+        add("program-folder-contents: " + " ".join(_names(Path(chosen), lambda c: c.name + ("/" if _safe_isdir(c) else ""))[:50]))
+
+    # --- settings / profile folders
+    profiles = list_profiles(home, env)
+    pidx = {os.path.normcase(os.path.normpath(str(p))): i + 1 for i, p in enumerate(profiles)}
+
+    def mask(c: Path) -> str:
+        if os.path.normcase(os.path.normpath(str(c))) in pidx:
+            return "<profile#%d>%s" % (pidx[os.path.normcase(os.path.normpath(str(c)))], ".jmri" if c.name.lower().endswith(".jmri") else "")
+        if _safe_isdir(c) and _is_profile(c):
+            return "<profile>"
+        if _KNOWN_SETTINGS_NAMES.match(c.name):
+            return c.name + ("/" if _safe_isdir(c) else "")
+        return ("<dir>" if _safe_isdir(c) else "<file%s>" % (c.suffix.lower() or "")) 
+
+    bases = _profile_bases(home, env)
+    add("settings-places: %d checked, %d exist, %d profiles found" % (len(bases), sum(_safe_isdir(b) for b in bases), len(profiles)))
+    for b in bases:
+        if not _safe_isdir(b):
+            continue
+        add("settings-place %s: %s" % (rp(b), " ".join(_names(b, mask)[:60]) or "(empty)"))
+        px = b / "profiles.xml"
+        if px.is_file():
+            for line in _xml_report(px):
+                add("profiles.xml: " + line)
+            extra = _profiles_xml_dirs(b)
+            add("profiles.xml names %d folders, %d of them profiles or holding profiles"
+                % (len(extra), sum(1 for e in extra if _safe_isdir(e) and (_is_profile(e) or any(_is_profile(c) for c in _safe_children(e))))))
+    for f in _app_config_files(home, env)[:6]:
+        add("app-settings-file %s" % f.name)
+        for line in _props_report(f):
+            add("  " + line)
+
+    # --- which profile
+    used = last_used_details(profiles, home, env) if profiles else None
+    if used:
+        add("last-used: profile#%d via %s key=%s matched-as=%s" % (pidx.get(os.path.normcase(os.path.normpath(str(used[0]))), 0), used[1].name, used[2], used[3]))
+    else:
+        add("last-used: no settings value names a profile" if profiles else "last-used: no profiles found")
+
+    chosen_profile, source = locate_profile(home, env)
+    if not chosen_profile:
+        return out
+    prof = Path(chosen_profile)
+    add("chosen-profile: #%d source=%s" % (pidx.get(os.path.normcase(os.path.normpath(str(prof))), 0), source))
+
+    def inside(c: Path) -> str:
+        name = c.name
+        if name.startswith("jmri-") and _safe_isdir(c):
+            return "jmri-<node>/"
+        return name + ("/" if _safe_isdir(c) else "")
+
+    add("profile-folder: " + " ".join(_names(prof, inside)[:60]))
+    pdir = prof / "profile"
+    add("profile/: " + " ".join(_names(pdir, inside)[:60]))
+    nodes = [c for c in _safe_children(pdir) if c.name.startswith("jmri-") and _safe_isdir(c)]
+    for n in nodes[:3]:
+        add("profile/jmri-<node>/: " + " ".join(sorted(c.name for c in _safe_children(n))[:40]))
+    for sub in sorted((c for c in _safe_children(prof) if _safe_isdir(c) and c.name != "profile" and not c.name.startswith("jmri-")),
+                      key=lambda c: c.name)[:12]:
+        add("%s/: %s" % (sub.name, " ".join(sorted(c.name for c in _safe_children(sub))[:30])))
+
+    add("profile.properties: ")
+    for line in _props_report(pdir / "profile.properties"):
+        add("  " + line)
+    xmls = [pdir / "profile.xml"] + [n / "profile.xml" for n in nodes[:3]] + [prof / "throttle" / "WiThrottlePreferences.xml"]
+    for x in xmls:
+        if x.is_file():
+            label = "profile/%s%s" % ("jmri-<node>/" if x.parent.name.startswith("jmri-") else "", x.name) if x.name == "profile.xml" else "throttle/" + x.name
+            for line in _xml_report(x):
+                add("%s: %s" % (label, line))
+    # Every other XML or properties file in the profile (one level), because the server settings may live in any of them.
+    seen = set(str(x) for x in xmls) | {str(pdir / "profile.properties")}
+    others: List[Path] = []
+    for d in [prof] + [c for c in _safe_children(prof) if _safe_isdir(c) and not c.name.startswith("jmri-") and c.name != "profile"]:
+        others += [c for c in _safe_children(d) if c.is_file() and c.suffix.lower() in (".xml", ".properties") and str(c) not in seen
+                   and c.name.lower() != "roster.xml"]
+    for o in sorted(others)[:20]:
+        rel = o.relative_to(prof).as_posix()
+        if o.suffix.lower() == ".properties":
+            add("extra %s: %s" % (rel, " ".join(_props_report(o)[:30])))
+        else:
+            add("extra %s: %s" % (rel, " | ".join(_xml_report(o)[:4])))
+
+    # --- what the parser concluded
+    info = read_profile(chosen_profile)
+    add("parsed: ports l2/l3/web=%d/%d/%d sources=%s | started-by-jmri=%s | connection=%s%s"
+        % (info.ports["loconet_tcp"], info.ports["withrottle"], info.ports["web"],
+           ";".join("%s<-%s" % (k, v) for k, v in info.port_sources.items()),
+           ",".join(info.servers_configured) or "none", info.connection_kind, "(disabled)" if info.connection_disabled else ""))
+    where = (parse_properties(_read(pdir / "profile.properties")).get("jmri-jmrit-roster.directory") or "").strip()
+    add("roster: directory-setting=%s roster.xml=%s locos=%s" % (
+        where if where in ("", "preference:", "profile:", "program:", "home:", "scripts:") else "<custom>",
+        "found" if (prof / "roster.xml").is_file() else "not-in-profile", "unknown" if info.roster_count is None else info.roster_count))
+    return out
+
+
+def _safe_isdir(p: Path) -> bool:
+    try:
+        return p.is_dir()
+    except OSError:
+        return False
+
+
+def _safe_isfile(p: Path) -> bool:
+    try:
+        return p.is_file()
+    except OSError:
+        return False
+
+
+def _safe_children(d: Path) -> List[Path]:
+    try:
+        return list(d.iterdir()) if d.is_dir() else []
+    except OSError:
+        return []
+
+
+def diagnostic_lines(home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None,
+                     program_dirs: Optional[Sequence[Path]] = None) -> List[str]:
+    """Lines for the program log describing JMRI's files on this PC (see the notes above). Never raises."""
+    h = home if home is not None else Path(os.path.expanduser("~"))
+    e = os.environ if env is None else env
+    try:
+        raw = _diag_collect(h, e, program_dirs)
+    except Exception as exc:                                  # a report must never break the wizard
+        raw = ["report stopped early: %s" % type(exc).__name__]
+    lines: List[str] = []
+    for line in raw:
+        line = redact_text(line, h, e)
+        if len(line) > DIAG_MAX_LINE:
+            line = line[:DIAG_MAX_LINE] + "...(cut)"
+        lines.append("JMRI FILES: " + line)
+        if len(lines) >= DIAG_MAX_LINES:
+            lines.append("JMRI FILES: ...(report cut at %d lines)" % DIAG_MAX_LINES)
+            break
+    return lines

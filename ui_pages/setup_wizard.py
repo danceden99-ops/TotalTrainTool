@@ -3,6 +3,10 @@ startup choices and the logging defaults."""
 import asyncio
 import logging
 import os
+import platform
+import re
+import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
@@ -14,9 +18,12 @@ import ai_settings
 import jmri_info
 from retry_policy import clamp_boot_delay
 import winstart
-from config import APP_DIR, save_config
+import wizard_log
+from config import APP_DIR, CONFIG_FILE, save_config
 from setup_probe import add_firewall_rule, connect_wifi_ssid, probe_all, probe_log_summary
+from ui_pages import setup_preferred
 from ui_pages.common import build_roster_browser_dialog
+from version import __version__
 
 log = logging.getLogger("totaltraintool")
 
@@ -24,11 +31,23 @@ log = logging.getLogger("totaltraintool")
 def build(app_state):
     cfg = app_state.cfg
     probe_data: Dict[str, Any] = {}
+    # prompted: the "is JMRI serving everything?" prompt has been shown for this opening of the wizard.
+    # continued: the user chose to carry on with the direct DCS52 USB / LNWI setup, so re-scans keep that choice.
+    pref_state: Dict[str, Any] = {"prompted": False, "continued": False, "status": None, "plan": None}
+    wlog = wizard_log.WizardLog()                  # wizard events for the program log (see wizard_log.py)
+    who = {"by": "user"}                           # who is changing a choice: user | scan | plan (for the log)
+    STEP_CODES = {"Layer 2": "l2", "Layer 3": "l3", "JMRI Roster": "roster", "AI Assistant": "ai",
+                  "Windows Tray": "windows", "Logging & Finish": "finish"}
     is_local = ai_settings.is_local_client()
 
-    open_roster_browser = build_roster_browser_dialog(lambda p: setattr(roster_path_in, "value", p))
+    def _picked_roster(path: str) -> None:
+        roster_path_in.value = path
+        wlog.event("roster_path_picked", via="browser", found=bool(path))
+
+    open_roster_browser = build_roster_browser_dialog(_picked_roster)
 
     def open_browser() -> None:
+        wlog.event("button", name="browse_roster")
         start = (roster_path_in.value or "").strip() or str(Path.home())
         open_roster_browser(start)
 
@@ -44,6 +63,7 @@ def build(app_state):
         ).classes("text-xs text-slate-400 mb-2")
 
         probe_status_lbl = ui.label("Probing hardware and local services...").classes("text-xs text-amber-300")
+        pref_banner_lbl = ui.label("").classes("text-xs text-slate-300")
 
         with ui.stepper().props("vertical").classes("w-full") as stepper:
             # ========================================================== STEP 1: Layer 2
@@ -135,7 +155,7 @@ def build(app_state):
                     with ui.row().classes("w-full items-center gap-2"):
                         wifi_select = ui.select([], label="Visible Wi-Fi Networks (LNWI listed first)", with_input=True) \
                             .classes("flex-1")
-                        ui.button("Scan Wi-Fi", icon="wifi_find", on_click=lambda: run_probes()).props("dense outline")
+                        ui.button("Scan Wi-Fi", icon="wifi_find", on_click=lambda: run_probes("wifi_scan")).props("dense outline")
                         wifi_conn_btn = ui.button("Connect", icon="wifi", color="primary").props("dense")
 
                     async def connect_selected_wifi() -> None:
@@ -145,12 +165,14 @@ def build(app_state):
                             return
                         wifi_conn_btn.disable()
                         try:
+                            wlog.event("button", name="wifi_connect")
                             ok, msg = await asyncio.to_thread(connect_wifi_ssid, ssid)
                             log.info("SETUP Wi-Fi connect request: %s", "sent" if ok else "failed")
+                            wlog.event("wifi_connect_result", ok=ok)
                             ui.notify(msg, type="positive" if ok else "warning", timeout=6000)
                             if ok:
                                 await asyncio.sleep(2.0)
-                                await run_probes()
+                                await run_probes("wifi_connect")
                         finally:
                             wifi_conn_btn.enable()
 
@@ -172,7 +194,7 @@ def build(app_state):
                 with ui.stepper_navigation():
                     ui.button("Back", on_click=stepper.previous).props("flat")
                     ui.button("Re-scan", icon="refresh", on_click=lambda: run_probes()).props("flat")
-                    ui.button("Skip Step", on_click=lambda: (setattr(l3_choice, "value", "skip"), stepper.next())).props("flat")
+                    ui.button("Skip Step", on_click=lambda: (wlog.event("skip", step="l3"), setattr(l3_choice, "value", "skip"), stepper.next())).props("flat")
                     ui.button("Next", on_click=stepper.next, color="primary")
 
             # ========================================================== STEP 3: Roster
@@ -222,7 +244,7 @@ def build(app_state):
                 with ui.stepper_navigation():
                     ui.button("Back", on_click=stepper.previous).props("flat")
                     ui.button("Re-scan", icon="refresh", on_click=lambda: run_probes()).props("flat")
-                    ui.button("Skip Step", on_click=lambda: (setattr(roster_choice, "value", "skip"), stepper.next())).props("flat")
+                    ui.button("Skip Step", on_click=lambda: (wlog.event("skip", step="roster"), setattr(roster_choice, "value", "skip"), stepper.next())).props("flat")
                     ui.button("Next", on_click=stepper.next, color="primary")
 
             # ========================================================== STEP 4: AI assistant (optional)
@@ -230,7 +252,7 @@ def build(app_state):
                 ai = ai_settings.build(cfg, is_local, on_disable=lambda: stepper.next())
                 with ui.stepper_navigation():
                     ui.button("Back", on_click=stepper.previous).props("flat")
-                    ui.button("Skip Step", on_click=lambda: (ai.reset(), stepper.next())).props("flat")
+                    ui.button("Skip Step", on_click=lambda: (wlog.event("skip", step="ai"), ai.reset(), stepper.next())).props("flat")
                     ui.button("Next", on_click=stepper.next, color="primary")
 
             # ========================================================== STEP 5: Windows integration (optional)
@@ -267,7 +289,7 @@ def build(app_state):
                          "delay is mainly useful when JMRI must claim the USB port first.").classes("text-xs text-slate-400")
                 with ui.stepper_navigation():
                     ui.button("Back", on_click=stepper.previous).props("flat")
-                    ui.button("Skip Step", on_click=lambda: (setattr(tray_sw, "value", False),
+                    ui.button("Skip Step", on_click=lambda: (wlog.event("skip", step="windows"), setattr(tray_sw, "value", False),
                                                              setattr(boot_sw, "value", False), stepper.next())).props("flat")
                     ui.button("Next", on_click=stepper.next, color="primary")
 
@@ -317,7 +339,9 @@ def build(app_state):
                         fw_add_btn.disable()
                         ok = False
                         try:
+                            wlog.event("button", name="add_firewall_rule")
                             ok, msg = await asyncio.to_thread(add_firewall_rule, 8080)
+                            wlog.event("firewall_rule_result", ok=ok)
                             ui.notify(msg, type="positive" if ok else "warning", timeout=6000)
                             if ok:
                                 fw_status_lbl.set_text("Inbound TCP port 8080 (Private): Allowed")
@@ -332,6 +356,19 @@ def build(app_state):
                 with ui.stepper_navigation():
                     ui.button("Back", on_click=stepper.previous).props("flat")
                     finish_btn = ui.button("Finish & Start Capture", icon="check", color="positive")
+
+        # ------------------------------------------------------------------ Event log for the program log
+        def _log_step(e) -> None:
+            name = str(getattr(e, "value", "") or "")
+            wlog.event("step", step=next((c for k, c in STEP_CODES.items() if name.startswith(k)), "other"))
+
+        def _log_choice(field: str, value: Any) -> None:
+            wlog.event("choice", field=field, value=value, by=who["by"])
+
+        stepper.on_value_change(_log_step)
+        l2_mode.on_value_change(lambda e: _log_choice("l2_mode", e.value))
+        l3_choice.on_value_change(lambda e: _log_choice("l3_choice", e.value))
+        roster_choice.on_value_change(lambda e: _log_choice("roster_choice", e.value))
 
         # ------------------------------------------------------------------ Probing & Rendering
         ADVICE_COLOURS = {"ok": "text-emerald-300", "warn": "text-amber-300", "info": "text-slate-300"}
@@ -515,14 +552,114 @@ def build(app_state):
             _render_advice(res)
             probe_status_lbl.set_text("Discovery complete. Review or override selections below.")
 
-        async def run_probes() -> None:
+        def _apply_direct_attach_plan(plan) -> None:
+            """Select the direct DCS52 USB and/or LNWI choices for the layers JMRI is not serving."""
+            who["by"] = "plan"
+            try:
+                if plan.l2_mode:
+                    l2_mode.value = plan.l2_mode
+                    sync_l2_visibility()
+                if plan.l3_choice:
+                    l3_choice.value = plan.l3_choice
+                    sync_l3_visibility()
+            finally:
+                who["by"] = "user"
+
+        def _after_scan(res: Dict[str, Any]) -> None:
+            """Judge the scan against the preferred setup (JMRI serving Layer 2, Layer 3 and the roster), update the
+            banner and, the first time after the wizard opens, ask the user what to do if something is missing."""
+            jmri = res.get("jmri")
+            if jmri is None:
+                return
+            status = jmri_info.preferred_setup_status(jmri, res)
+            plan = jmri_info.direct_attach_plan(status, res)
+            pref_state["status"], pref_state["plan"] = status, plan
+            log.info(jmri_info.preferred_log_line(status))
+            n_ok, n_all = len(status.working), len(status.services)
+            if status.all_ok:
+                pref_banner_lbl.set_text("Preferred setup: JMRI is serving Layer 2, Layer 3 and the roster (%d of %d "
+                                         "services answering)." % (n_ok, n_all))
+                pref_banner_lbl.classes("text-emerald-300", remove="text-amber-300 text-slate-300")
+            else:
+                pref_banner_lbl.set_text("Preferred setup: %d of %d JMRI services answering (%s not working)."
+                                         % (n_ok, n_all, ", ".join({"l2": "Layer 2", "l3": "Layer 3"}.get(x.key, "roster")
+                                                                   for x in status.failing)))
+                pref_banner_lbl.classes("text-amber-300", remove="text-emerald-300 text-slate-300")
+            pref.render(status, plan)
+            if status.all_ok:
+                pref_state["continued"] = False
+                if pref.is_open():
+                    pref.close()
+            elif pref_state["continued"]:
+                _apply_direct_attach_plan(plan)          # keep the user's choice through re-scans
+            elif not pref_state["prompted"]:
+                pref_state["prompted"] = True
+                wlog.event("prompt_shown", working=[x.key for x in status.working], missing=[x.key for x in status.failing],
+                           jmri_found=status.jmri_present, jmri_running=status.jmri_running)
+                pref.open()
+
+        async def _pref_rescan() -> None:
+            wlog.event("prompt_choice", choice="rescan")
+            await run_probes("prompt_rescan")
+            st = pref_state["status"]
+            if st is not None:
+                ui.notify("Scan finished: %d of %d JMRI services answering." % (len(st.working), len(st.services)),
+                          type="positive" if st.all_ok else "info")
+
+        def _pref_quit() -> None:
+            st = pref_state["status"]
+            if st is not None:
+                log.info(jmri_info.preferred_log_line(st, "quit"))
+            wlog.event("prompt_choice", choice="quit")
+            pref.close()
+            dialog.close()
+            wlog.event("closed", reason="quit_not_saved")
+            ui.notify("Setup was not saved. Turn on JMRI's Layer 2, Layer 3 and web services (the prompt listed how), then "
+                      "start TotalTrainTool again or choose Setup > Run Setup Wizard.", type="info", timeout=15000)
+
+        def _pref_continue() -> None:
+            st, plan = pref_state["status"], pref_state["plan"]
+            if st is not None:
+                log.info(jmri_info.preferred_log_line(st, "direct_attach"))
+            pref_state["continued"] = True
+            wlog.event("prompt_choice", choice="direct_attach")
+            if plan is not None:
+                _apply_direct_attach_plan(plan)
+            pref.close()
+            ui.notify("Continuing without JMRI's services. Review each step: the Layer 2 and Layer 3 choices were set "
+                      "for direct DCS52 USB and LNWI where possible.", type="info", timeout=10000)
+
+        async def run_probes(trigger: str = "rescan") -> None:
             probe_status_lbl.set_text("Probing COM ports, LocoNetOverTcp, LNWI/WiThrottle, and JMRI Roster...")
-            res = await asyncio.to_thread(probe_all)
-            _apply_probe_results(res)
+            wlog.event("scan_start", trigger=trigger)
+            t0 = time.monotonic()
+            try:
+                res = await asyncio.to_thread(probe_all)
+            except Exception as exc:                      # a failed probe must not leave the wizard blank
+                wlog.exception("scan_failed", exc)
+                probe_status_lbl.set_text("The scan failed (details are in the program log). Press Re-scan to try again.")
+                return
+            wlog.event("scan_done", ms=int((time.monotonic() - t0) * 1000),
+                       **{"t_" + k: v for k, v in (res.get("timings") or {}).items()})
+            if trigger == "open":
+                # Once per opening: a read-only picture of JMRI's files, so the detection can be checked on a real install.
+                for line in await asyncio.to_thread(jmri_info.diagnostic_lines):
+                    log.info(line)
+            who["by"] = "scan"
+            try:
+                _apply_probe_results(res)
+                _after_scan(res)
+            except Exception as exc:
+                wlog.exception("results_not_shown", exc)
+                probe_status_lbl.set_text("The scan finished but its results could not be shown (details are in the program log).")
+            finally:
+                who["by"] = "user"
 
         async def finish_wizard() -> None:
+            wlog.event("button", name="finish")
             err = ai.validate()
             if err:
+                wlog.event("finish_blocked", reason="ai_key_invalid")
                 ui.notify("The AI key was not saved: " + err + " Go back to the AI step to fix it or skip it.",
                           type="warning", timeout=8000)
                 return
@@ -571,6 +708,13 @@ def build(app_state):
                          ai_settings.slot_text(ai_providers.primary(cfg)), ai_settings.slot_text(ai_providers.backup(cfg)),
                          cfg.boot_delay_sec)
                 app_state.set_continuous_logging(cfg.continuous_logging)
+                m = re.search(r":(\d{2,5})(?:/|$)", cfg.jmri_json_url or "")
+                wlog.event("saved", l2=cfg.l2_mode, l2_host=wizard_log.host_kind(cfg.jmri_tcp_host), l2_port=cfg.jmri_tcp_port,
+                           com_port_set=bool(cfg.com_port), baud=cfg.baud_rate, l3=cfg.l3_enabled,
+                           l3_host=wizard_log.host_kind(cfg.withrottle_host), l3_port=cfg.withrottle_port,
+                           roster=roster_choice.value, roster_path_set=bool(cfg.jmri_roster_path),
+                           web_port=int(m.group(1)) if m else None, log_level=cfg.log_level,
+                           prompt_continued=pref_state["continued"])
 
                 if roster_choice.value == "web":
                     await app_state.sync_roster_from_web()
@@ -578,6 +722,7 @@ def build(app_state):
                     app_state.reload_roster()
 
                 dialog.close()
+                wlog.event("closed", reason="finished")
                 app_state.start_capture()
                 ui.notify("Setup saved to sniffer_config.json", type="positive")
                 if cfg.run_as_tray:
@@ -586,14 +731,22 @@ def build(app_state):
                 # The Setup dialog was built when the page loaded, before these choices were saved. Reload so it
                 # shows them; otherwise its next Save would silently put the old values back.
                 ui.navigate.reload()
+            except Exception as exc:                      # leave a trace instead of failing silently
+                wlog.exception("finish_failed", exc)
+                ui.notify("Setup could not be completed (details are in the program log).", type="negative")
             finally:
                 finish_btn.enable()
 
         finish_btn.on_click(finish_wizard)
 
         def open_wizard() -> None:
+            pref_state.update(prompted=False, continued=False, status=None, plan=None)
+            wlog.start()
+            wlog.event("open", app=__version__, first_run=not CONFIG_FILE.exists(), os=platform.system() + "-" + platform.release(),
+                       python=platform.python_version(), frozen=bool(getattr(sys, "frozen", False)), ai_local=is_local)
             stepper.set_value("Layer 2: LocoNet Source")
             dialog.open()
-            asyncio.create_task(run_probes())
+            asyncio.create_task(run_probes("open"))
 
+    pref = setup_preferred.build(on_rescan=_pref_rescan, on_quit=_pref_quit, on_continue=_pref_continue)
     return SimpleNamespace(open=open_wizard)

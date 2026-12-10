@@ -3,6 +3,7 @@ import re
 import socket
 import string
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -312,19 +313,65 @@ def add_firewall_rule(port: int = 8080, rule_name: str = FIREWALL_RULE_NAME, tim
         return False, str(exc)
 
 
+def _ports_to_try(configured: int, default: int) -> List[int]:
+    """The port JMRI's files say, then the default port: a file that was read wrongly must not hide a server that is
+    answering where JMRI normally puts it."""
+    return [configured] if configured == default else [configured, default]
+
+
 def probe_all() -> Dict[str, Any]:
     """Run all passive Layer 2, Layer 3, and Roster probes."""
+    timings: Dict[str, int] = {}                  # milliseconds per probe, for the program log
+    t = time.monotonic()
+
+    def lap(name: str) -> None:
+        nonlocal t
+        now = time.monotonic()
+        timings[name] = int((now - t) * 1000)
+        t = now
+
     com_ports = probe_com_ports(check_open=True)
+    lap("com")
     jmri = jmri_info.scan()                       # read-only look at an installed JMRI; its ports are probed below
-    p_l2, p_wt, p_web = jmri.ports["loconet_tcp"], jmri.ports["withrottle"], jmri.ports["web"]
-    jmri_tcp_ok, jmri_tcp_msg = probe_loconet_over_tcp("127.0.0.1", p_l2)
+    lap("jmri_files")
+    d = jmri_info.DEFAULT_PORTS
+
+    p_l2, jmri_tcp_ok, jmri_tcp_msg = jmri.ports["loconet_tcp"], False, ""
+    for i, port in enumerate(_ports_to_try(jmri.ports["loconet_tcp"], d["loconet_tcp"])):
+        ok, msg = probe_loconet_over_tcp("127.0.0.1", port)
+        if i == 0 or ok:
+            p_l2, jmri_tcp_ok, jmri_tcp_msg = port, ok, msg
+        if ok:
+            break
+    lap("l2_tcp")
+
+    p_wt, jmri_wt = jmri.ports["withrottle"], {}
+    for i, port in enumerate(_ports_to_try(jmri.ports["withrottle"], d["withrottle"])):
+        r = probe_withrottle("127.0.0.1", port)
+        if i == 0 or r["ok"]:
+            p_wt, jmri_wt = port, r
+        if r["ok"]:
+            break
+    lap("l3_jmri")
+
+    p_web, web_roster_ok, web_roster_count, web_roster_msg = jmri.ports["web"], False, 0, ""
+    for i, port in enumerate(_ports_to_try(jmri.ports["web"], d["web"])):
+        ok, count, msg = probe_jmri_web_roster(f"http://127.0.0.1:{port}/json/roster")
+        if i == 0 or ok:
+            p_web, web_roster_ok, web_roster_count, web_roster_msg = port, ok, count, msg
+        if ok:
+            break
+    lap("web_roster")
+
     lnwi = probe_withrottle("192.168.7.1", 12090)
-    jmri_wt = probe_withrottle("127.0.0.1", p_wt)
+    lap("lnwi")
     roster_paths = autodetect_roster_paths()
+    lap("roster_files")
     web_url = f"http://127.0.0.1:{p_web}/json/roster"
-    web_roster_ok, web_roster_count, web_roster_msg = probe_jmri_web_roster(web_url)
     wifi_info = probe_wifi_networks()
+    lap("wifi")
     fw_exists = check_firewall_rule_exists()
+    lap("firewall")
 
     return {
         "com_ports": com_ports,
@@ -335,8 +382,10 @@ def probe_all() -> Dict[str, Any]:
         "firewall_8080": fw_exists,
         "roster_paths": roster_paths,
         "jmri": jmri,
+        "timings": timings,
         "web_roster": {
             "url": web_url,
+            "port": p_web,
             "ok": web_roster_ok,
             "count": web_roster_count,
             "msg": web_roster_msg,
