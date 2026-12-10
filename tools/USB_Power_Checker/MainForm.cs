@@ -271,7 +271,7 @@ public sealed class MainForm : Form
                 targets.Select(h => (hub: h, error: UsbHubScanner.SetAllowPowerOff(h, allow))).ToList());
 
             foreach (var (hub, error) in results)
-                Log(error == null ? $"  OK      {hub.Name}  [{hub.DeviceId}]" : $"  FAILED  {hub.Name}  [{hub.DeviceId}] - {error}");
+                Log(error == null ? $"  OK      {hub.Label}  [{hub.DeviceId}]" : $"  FAILED  {hub.Label}  [{hub.DeviceId}] - {error}");
 
             UpdateView();
         });
@@ -325,7 +325,7 @@ public sealed class MainForm : Form
             var results = await Task.Run(() =>
                 targets.Select(h => (hub: h, error: UsbHubScanner.SetAllowPowerOff(h, false))).ToList());
             foreach (var (hub, error) in results)
-                if (error != null) Log($"  FAILED  {hub.Name}  [{hub.DeviceId}] - {error}");
+                if (error != null) Log($"  FAILED  {hub.Label}  [{hub.DeviceId}] - {error}");
             Log($"  Hubs changed: {results.Count(r => r.error == null)} of {results.Count}");
 
             await ReloadPowerPlanAsync();
@@ -376,7 +376,7 @@ public sealed class MainForm : Form
         _grid.Rows.Clear();
         foreach (UsbHub hub in _hubs)
         {
-            int i = _grid.Rows.Add(hub.HubType, hub.Name, hub.PowerOffText, string.Join(", ", hub.TrainDevices), hub.DeviceId);
+            int i = _grid.Rows.Add(hub.HubType, hub.Label, hub.PowerOffText, string.Join(", ", hub.TrainDevices), hub.DeviceId);
             DataGridViewRow row = _grid.Rows[i];
             row.Tag = hub;
             row.DefaultCellStyle.BackColor = hub.PowerOff switch
@@ -495,7 +495,7 @@ public sealed class MainForm : Form
         sb.AppendLine();
         sb.AppendLine("USB hubs (" + _hubs.Count + "):");
         foreach (UsbHub h in _hubs)
-            sb.AppendLine($"  [{h.HubType}] {h.Name} | may turn off: {h.PowerOffText} | {h.DeviceId}");
+            sb.AppendLine($"  [{h.HubType}] {h.Label} | may turn off: {h.PowerOffText} | {h.DeviceId}");
 
         sb.AppendLine();
         sb.AppendLine("USB devices listed (" + _devices.Count + "):");
