@@ -6,7 +6,7 @@ train interface) USB connection drop out.
 Build:  install the .NET 8 SDK, then run build.bat  ->  dist\USB_Power_Checker.exe (single file, run as administrator)
 
 What it shows / changes
-- Every USB root hub and generic USB hub: "Allow the computer to turn off this device to save power"
+- Every USB host controller (xHCI), root hub and generic USB hub: "Allow the computer to turn off this device to save power"
 - Power plan > USB settings > USB selective suspend setting (plugged in and battery)
 - Power plan > USB settings > USB 3 Link Power Management (hidden in Windows, still changeable here)
 - Train equipment (DCS52, NCE USB interface, LocoBuffer-USB/NG, Lenz LI-USB, EVOX, TCS/LCC, ...) with its

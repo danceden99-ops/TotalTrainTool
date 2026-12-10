@@ -35,7 +35,18 @@ public static class UsbHubScanner
                 string status = obj["Status"] as string ?? "";
 
                 bool isRoot = id.StartsWith(@"USB\ROOT_HUB", StringComparison.OrdinalIgnoreCase);
-                bool isHub = isRoot
+
+                // USB host controllers (e.g. "USB xHCI Compliant Host Controller") sit above the root hubs and
+                // have their own "Allow the computer to turn off this device" checkbox.
+                bool isController = !isRoot
+                    && (service.Equals("USBXHCI", StringComparison.OrdinalIgnoreCase)
+                        || service.Equals("USBEHCI", StringComparison.OrdinalIgnoreCase)
+                        || service.Equals("USBOHCI", StringComparison.OrdinalIgnoreCase)
+                        || service.Equals("USBUHCI", StringComparison.OrdinalIgnoreCase)
+                        || name.Contains("host controller", StringComparison.OrdinalIgnoreCase)
+                        || name.Contains("xhci", StringComparison.OrdinalIgnoreCase));
+
+                bool isHub = isRoot || isController
                     || service.Equals("USBHUB", StringComparison.OrdinalIgnoreCase)
                     || service.Equals("USBHUB3", StringComparison.OrdinalIgnoreCase)
                     || name.Contains("hub", StringComparison.OrdinalIgnoreCase);
@@ -46,7 +57,8 @@ public static class UsbHubScanner
                     DeviceId = id,
                     Name = name,
                     Status = status,
-                    HubType = isRoot ? "Root Hub"
+                    HubType = isController ? "Host Controller"
+                        : isRoot ? "Root Hub"
                         : name.Contains("generic", StringComparison.OrdinalIgnoreCase) ? "Generic Hub"
                         : "USB Hub"
                 };
@@ -60,7 +72,7 @@ public static class UsbHubScanner
         }
 
         List<UsbHub> sorted = hubs
-            .OrderBy(h => h.HubType == "Root Hub" ? 0 : 1)
+            .OrderBy(h => h.HubType == "Host Controller" ? 0 : h.HubType == "Root Hub" ? 1 : 2)
             .ThenBy(h => h.Name, StringComparer.OrdinalIgnoreCase)
             .ThenBy(h => h.DeviceId, StringComparer.OrdinalIgnoreCase)
             .ToList();
@@ -68,7 +80,7 @@ public static class UsbHubScanner
         return sorted;
     }
 
-    private static readonly Regex VidPid = new(@"^USB\\VID_([0-9A-F]{4})&PID_([0-9A-F]{4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+    private static readonly Regex VidPid = new(@"^(?:USB\\VID_([0-9A-F]{4})&PID_|PCI\\VEN_([0-9A-F]{4})&DEV_)([0-9A-F]{4})", RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     /// <summary>Hubs often share a name (three "USB Root Hub (USB 3.0)"), so number them and add the USB ID.</summary>
     private static void AssignLabels(List<UsbHub> sorted)
@@ -83,7 +95,10 @@ public static class UsbHubScanner
                 string label = total > 1 ? $"{hub.Name} #{n}" : hub.Name;
                 Match m = VidPid.Match(hub.DeviceId);
                 if (m.Success)
-                    label += $" ({m.Groups[1].Value.ToUpperInvariant()}:{m.Groups[2].Value.ToUpperInvariant()})";
+                {
+                    string vendor = m.Groups[1].Success ? m.Groups[1].Value : m.Groups[2].Value;
+                    label += $" ({vendor.ToUpperInvariant()}:{m.Groups[3].Value.ToUpperInvariant()})";
+                }
                 hub.Label = label;
             }
         }
