@@ -128,6 +128,8 @@ public static class TrainDeviceScanner
         foreach (Entry e in entries)
         {
             if (!e.PnpClass.Equals("Ports", StringComparison.OrdinalIgnoreCase)) continue;
+            // "Standard Serial over Bluetooth link (COMn)" ports are virtual, not a cable to train equipment.
+            if (IsBluetoothId(e.Id)) continue;
             Match m = ComRx.Match(e.Name);
             if (!m.Success) continue;
             string? top = TopUsb(e.Id);
@@ -153,6 +155,11 @@ public static class TrainDeviceScanner
             bool hasCom = coms is { Count: > 0 } || ComRx.IsMatch(e.Name);
             string comText = coms is { Count: > 0 } ? string.Join(", ", coms)
                 : ComRx.Match(e.Name) is { Success: true } cm ? cm.Groups[1].Value : "";
+            if (e.PnpClass.Equals("Bluetooth", StringComparison.OrdinalIgnoreCase))
+            {
+                hasCom = false;
+                comText = "";
+            }
 
             string searchText = $"{e.Name} {e.Manufacturer} {portText}";
             (MatchKind kind, string label) = Classify(vid, pid, searchText, hasCom, saved);
@@ -160,7 +167,7 @@ public static class TrainDeviceScanner
 
             var dev = new TrainDevice
             {
-                Label = kind == MatchKind.Other ? e.Name : label,
+                Label = kind == MatchKind.Other || (label == GenericSerialLabel && e.Name.Length > 0) ? e.Name : label,
                 Kind = kind,
                 Vid = vid,
                 Pid = pid,
@@ -213,8 +220,14 @@ public static class TrainDeviceScanner
         "067B" => "Prolific USB-serial adapter",
         "1A86" => "WCH CH340 USB-serial adapter",
         "04D8" => "Microchip USB device",
-        _ => "USB-serial (COM port) device"
+        _ => GenericSerialLabel
     };
+
+    private const string GenericSerialLabel = "USB-serial (COM port) device";
+
+    private static bool IsBluetoothId(string id) =>
+        id.StartsWith(@"BTHENUM\", StringComparison.OrdinalIgnoreCase)
+        || id.StartsWith(@"BTH\", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsTopUsb(string id) =>
         id.StartsWith(@"USB\VID_", StringComparison.OrdinalIgnoreCase)
