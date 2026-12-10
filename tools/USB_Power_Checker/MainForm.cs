@@ -32,8 +32,8 @@ public sealed class MainForm : Form
     private readonly Button _btnRescan = new() { Text = "Rescan", AutoSize = true };
     private readonly Button _btnDisableSel = new() { Text = "Turn OFF power saving (selected)", AutoSize = true };
     private readonly Button _btnEnableSel = new() { Text = "Turn ON power saving (selected)", AutoSize = true };
-    private readonly Button _btnDisableAll = new() { Text = "Turn OFF power saving (all hubs)", AutoSize = true };
-    private readonly Button _btnEnableAll = new() { Text = "Turn ON power saving (all hubs)", AutoSize = true };
+    private readonly Button _btnDisableAll = new() { Text = "Turn OFF power saving (all hubs and controllers)", AutoSize = true };
+    private readonly Button _btnEnableAll = new() { Text = "Turn ON power saving (all hubs and controllers)", AutoSize = true };
     private readonly Button _btnFixAll = new() { Text = "Apply recommended for DCS52 (everything OFF)", AutoSize = true, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
     private readonly Button _btnCopy = new() { Text = "Copy report", AutoSize = true };
     private readonly Button _btnRemember = new() { Text = "Remember selected as train equipment...", AutoSize = true };
@@ -114,7 +114,7 @@ public sealed class MainForm : Form
         root.Controls.Add(planRow, 0, 1);
 
         // Hub grid group
-        var gbHubs = new GroupBox { Text = "USB root hubs and generic USB hubs: \"Allow the computer to turn off this device to save power\"", Dock = DockStyle.Fill, Padding = new Padding(8) };
+        var gbHubs = new GroupBox { Text = "USB host controllers, root hubs and generic USB hubs: \"Allow the computer to turn off this device to save power\"", Dock = DockStyle.Fill, Padding = new Padding(8) };
         var hubLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
         hubLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         hubLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -192,7 +192,7 @@ public sealed class MainForm : Form
         _devGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Match", HeaderText = "How identified", Width = 130 });
         _devGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Com", HeaderText = "COM port", Width = 70 });
         _devGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Usb", HeaderText = "USB ID", Width = 95 });
-        _devGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Via", HeaderText = "Connected through (nearest hub first)", Width = 260 });
+        _devGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Via", HeaderText = "Connected through (nearest first)", Width = 260 });
         _devGrid.Columns.Add(new DataGridViewTextBoxColumn { Name = "Risk", HeaderText = "Hub power saving", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, MinimumWidth = 150 });
     }
 
@@ -250,7 +250,7 @@ public sealed class MainForm : Form
             if (r.devErr != null) Log("Could not identify train equipment: " + r.devErr);
             if (r.ssErr != null) Log("Could not read USB selective suspend: " + r.ssErr);
             if (r.lpmErr != null) Log("Could not read USB 3 link power management: " + r.lpmErr);
-            Log($"Found {_hubs.Count} USB hub(s) and {_devices.Count(d => d.Kind != MatchKind.Other)} possible train device(s).");
+            Log($"Found {_hubs.Count} USB hub(s)/controller(s) and {_devices.Count(d => d.Kind != MatchKind.Other)} possible train device(s).");
             UpdateView();
         });
     }
@@ -266,7 +266,7 @@ public sealed class MainForm : Form
         await RunBusyAsync(async () =>
         {
             string what = allow ? "ON (computer may turn device off)" : "OFF (computer may NOT turn device off)";
-            Log($"Setting power saving {what} for {targets.Count} hub(s)...");
+            Log($"Setting power saving {what} for {targets.Count} hub(s)/controller(s)...");
             var results = await Task.Run(() =>
                 targets.Select(h => (hub: h, error: UsbHubScanner.SetAllowPowerOff(h, allow))).ToList());
 
@@ -307,7 +307,7 @@ public sealed class MainForm : Form
             "This will:\n\n" +
             "  - Disable USB selective suspend in the active Windows power plan (plugged in and battery)\n" +
             "  - Set USB 3 link power management to Off in the active power plan\n" +
-            "  - Clear \"Allow the computer to turn off this device to save power\" on every USB hub listed\n\n" +
+            "  - Clear \"Allow the computer to turn off this device to save power\" on every USB host controller and hub listed\n\n" +
             "This keeps USB ports powered for a stable DCS52 connection. You can reverse it with the \"Turn ON\" / \"Enable\" buttons.\n\nContinue?",
             Text, MessageBoxButtons.YesNo, MessageBoxIcon.Question);
         if (confirm != DialogResult.Yes) return;
@@ -367,7 +367,8 @@ public sealed class MainForm : Form
     {
         if (d.HubChain.Count == 0) return PowerOffState.NotSupported;
         if (d.HubChain.Any(h => h.PowerOff == PowerOffState.Allowed)) return PowerOffState.Allowed;
-        return d.HubChain.All(h => h.PowerOff == PowerOffState.Blocked) ? PowerOffState.Blocked : PowerOffState.NotSupported;
+        // Entries with no power checkbox can't be powered down through it, so they don't spoil an "OK".
+        return d.HubChain.Any(h => h.PowerOff == PowerOffState.Blocked) ? PowerOffState.Blocked : PowerOffState.NotSupported;
     }
 
     private void UpdateView()
@@ -398,8 +399,8 @@ public sealed class MainForm : Form
             PowerOffState st = ChainState(d);
             string risk = st switch
             {
-                PowerOffState.Allowed => "WARNING: Windows may power down a hub on this path",
-                PowerOffState.Blocked => "OK - power saving off on all hubs",
+                PowerOffState.Allowed => "WARNING: Windows may power down a hub or controller on this path",
+                PowerOffState.Blocked => "OK - power saving off on the path",
                 _ => "Unknown"
             };
             int i = _devGrid.Rows.Add(d.Label, d.KindText, d.ComPorts, $"{d.Vid}:{d.Pid}", d.ChainText, risk);
@@ -435,14 +436,14 @@ public sealed class MainForm : Form
         }
         else if (allowed == 0 && !ssOn && !lpmOn)
         {
-            string extra = unsupported > 0 ? $" ({unsupported} hub(s) have no power setting)" : "";
+            string extra = unsupported > 0 ? $" ({unsupported} hub/controller(s) have no power setting)" : "";
             SetSummary("All USB power saving is OFF - good for DCS52 stability." + extra, Good);
         }
         else
         {
             var parts = new List<string>();
             if (trainAtRisk > 0) parts.Add($"{trainAtRisk} train device(s) are behind a hub Windows may power down");
-            else if (allowed > 0) parts.Add($"{allowed} hub(s) may be turned off by Windows");
+            else if (allowed > 0) parts.Add($"{allowed} hub/controller(s) may be turned off by Windows");
             if (ssOn) parts.Add("USB selective suspend is enabled");
             if (lpmOn) parts.Add("USB 3 link power management is on");
             SetSummary("Attention: " + string.Join("; ", parts) + ". Use \"Apply recommended\".", Warn);
