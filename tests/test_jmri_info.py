@@ -448,3 +448,15 @@ class DirectAttachPlanTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PortBusyTests(unittest.TestCase):
+    def test_other_program_on_l2_port_is_named(self):
+        info = jmri_info.JmriInfo(installed=True, configured={"loconet_tcp": True},
+                                  ports={"loconet_tcp": 1234, "withrottle": 12090, "web": 12080})
+        probe = {"jmri_tcp": {"ok": False, "port": 1234, "msg": "Port open, but no LocoNetOverTcp VERSION banner received"}}
+        st = jmri_info.preferred_setup_status(info, probe)
+        l2 = [s for s in st.services if s.key == "l2"][0]
+        self.assertEqual(l2.state, "port_busy")
+        self.assertIn("LM Studio", l2.detail)
+        self.assertIn("1234", l2.detail)

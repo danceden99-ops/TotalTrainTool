@@ -4,6 +4,7 @@ import socket
 import string
 import subprocess
 import time
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
 
@@ -96,8 +97,28 @@ def probe_loconet_over_tcp(host: str = "127.0.0.1", port: int = 1234, timeout: f
         return False, "Not listening"
 
 
+COM_OPEN_TIMEOUT = 2.5      # seconds a port may take to open before it is reported as not responding
+
+
+def _try_open_port(serial_mod: Any, device: str) -> Dict[str, Any]:
+    """Open and close one port. Returns {accessible, in_use, ms}. Some virtual ports (Bluetooth, for example) take
+    seconds to answer, so this runs in a worker thread with a time limit."""
+    t0 = time.monotonic()
+    try:
+        ser = serial_mod.Serial(port=device, baudrate=57600, timeout=0.05)
+        ser.close()
+        return {"accessible": True, "in_use": False, "ms": int((time.monotonic() - t0) * 1000)}
+    except Exception as exc:
+        msg = str(exc)
+        in_use = "PermissionError" in msg or "Access is denied" in msg or "in use" in msg.lower()
+        return {"accessible": False, "in_use": in_use, "ms": int((time.monotonic() - t0) * 1000)}
+
+
 def probe_com_ports(check_open: bool = True) -> List[Dict[str, Any]]:
-    """Return detected serial/COM ports, identifying Digitrax/LocoNet USB hardware."""
+    """Return detected serial/COM ports, identifying Digitrax/LocoNet USB hardware.
+
+    Ports are open-checked at the same time, each with a time limit, so one slow or stuck port cannot hold up the scan.
+    A port that does not answer in time is reported as such (timed_out) and is not offered as available."""
     results: List[Dict[str, Any]] = []
     try:
         import serial
@@ -106,8 +127,22 @@ def probe_com_ports(check_open: bool = True) -> List[Dict[str, Any]]:
     except Exception:
         return results
 
-    for p in ports:
-        device = getattr(p, "device", "") or str(p)
+    devices = [getattr(p, "device", "") or str(p) for p in ports]
+    checks: Dict[str, Dict[str, Any]] = {}
+    if check_open and devices:
+        pool = ThreadPoolExecutor(max_workers=min(8, len(devices)), thread_name_prefix="comprobe")
+        futures = {d: pool.submit(_try_open_port, serial, d) for d in devices}
+        deadline = time.monotonic() + COM_OPEN_TIMEOUT
+        for d, f in futures.items():
+            try:
+                checks[d] = f.result(timeout=max(0.05, deadline - time.monotonic()))
+            except FutureTimeout:
+                checks[d] = {"accessible": False, "in_use": False, "ms": int(COM_OPEN_TIMEOUT * 1000), "timed_out": True}
+            except Exception:
+                checks[d] = {"accessible": False, "in_use": False, "ms": 0}
+        pool.shutdown(wait=False, cancel_futures=True)      # a port stuck in the driver is abandoned, not waited for
+
+    for p, device in zip(ports, devices):
         desc = getattr(p, "description", "") or ""
         mfg = getattr(p, "manufacturer", "") or ""
         prod = getattr(p, "product", "") or ""
@@ -118,25 +153,18 @@ def probe_com_ports(check_open: bool = True) -> List[Dict[str, Any]]:
         is_digitrax = (vid == DIGITRAX_VID) or any(kw in blob for kw in DIGITRAX_KEYWORDS)
         is_usb_serial = is_digitrax or (vid in USB_SERIAL_VIDS) or ("usb" in blob)
 
-        accessible = True
-        in_use = False
-        if check_open:
-            try:
-                ser = serial.Serial(port=device, baudrate=57600, timeout=0.05)
-                ser.close()
-            except Exception as exc:
-                accessible = False
-                msg = str(exc)
-                if "PermissionError" in msg or "Access is denied" in msg or "in use" in msg.lower():
-                    in_use = True
+        chk = checks.get(device) or {"accessible": True, "in_use": False, "ms": 0}
+        accessible, in_use, timed_out = bool(chk["accessible"]), bool(chk["in_use"]), bool(chk.get("timed_out"))
 
         if is_digitrax:
             status = "Digitrax / LocoNet USB (Available)" if accessible else (
-                "Digitrax / LocoNet USB (In use, e.g. JMRI)" if in_use else "Digitrax / LocoNet USB (Unavailable)"
+                "Digitrax / LocoNet USB (In use, e.g. JMRI)" if in_use else
+                "Digitrax / LocoNet USB (Did not respond)" if timed_out else "Digitrax / LocoNet USB (Unavailable)"
             )
         elif is_usb_serial:
             status = "USB Serial (not verified as Digitrax)" if accessible else (
-                "USB Serial (In use)" if in_use else "USB Serial (Unavailable)"
+                "USB Serial (In use)" if in_use else
+                "USB Serial (Did not respond)" if timed_out else "USB Serial (Unavailable)"
             )
         else:
             status = "Standard / Virtual COM (not Digitrax USB)"
@@ -149,6 +177,8 @@ def probe_com_ports(check_open: bool = True) -> List[Dict[str, Any]]:
             "is_digitrax": is_digitrax,
             "is_usb_serial": is_usb_serial,
             "accessible": accessible,
+            "timed_out": timed_out,
+            "open_ms": int(chk.get("ms") or 0),
             "status": status,
         })
 
@@ -319,76 +349,85 @@ def _ports_to_try(configured: int, default: int) -> List[int]:
     return [configured] if configured == default else [configured, default]
 
 
-def probe_all() -> Dict[str, Any]:
-    """Run all passive Layer 2, Layer 3, and Roster probes."""
-    timings: Dict[str, int] = {}                  # milliseconds per probe, for the program log
-    t = time.monotonic()
-
-    def lap(name: str) -> None:
-        nonlocal t
-        now = time.monotonic()
-        timings[name] = int((now - t) * 1000)
-        t = now
-
-    com_ports = probe_com_ports(check_open=True)
-    lap("com")
-    jmri = jmri_info.scan()                       # read-only look at an installed JMRI; its ports are probed below
-    lap("jmri_files")
-    d = jmri_info.DEFAULT_PORTS
-
-    p_l2, jmri_tcp_ok, jmri_tcp_msg = jmri.ports["loconet_tcp"], False, ""
-    for i, port in enumerate(_ports_to_try(jmri.ports["loconet_tcp"], d["loconet_tcp"])):
-        ok, msg = probe_loconet_over_tcp("127.0.0.1", port)
-        if i == 0 or ok:
-            p_l2, jmri_tcp_ok, jmri_tcp_msg = port, ok, msg
-        if ok:
+def _probe_l2(ports) -> Dict[str, Any]:
+    port, ok, msg = ports[0], False, ""
+    for i, p in enumerate(ports):
+        r_ok, r_msg = probe_loconet_over_tcp("127.0.0.1", p)
+        if i == 0 or r_ok:
+            port, ok, msg = p, r_ok, r_msg
+        if r_ok:
             break
-    lap("l2_tcp")
+    return {"port": port, "ok": ok, "msg": msg}
 
-    p_wt, jmri_wt = jmri.ports["withrottle"], {}
-    for i, port in enumerate(_ports_to_try(jmri.ports["withrottle"], d["withrottle"])):
-        r = probe_withrottle("127.0.0.1", port)
+
+def _probe_l3(ports) -> Dict[str, Any]:
+    port, res = ports[0], {}
+    for i, p in enumerate(ports):
+        r = probe_withrottle("127.0.0.1", p)
         if i == 0 or r["ok"]:
-            p_wt, jmri_wt = port, r
+            port, res = p, r
         if r["ok"]:
             break
-    lap("l3_jmri")
+    return {"port": port, "res": res}
 
-    p_web, web_roster_ok, web_roster_count, web_roster_msg = jmri.ports["web"], False, 0, ""
-    for i, port in enumerate(_ports_to_try(jmri.ports["web"], d["web"])):
-        ok, count, msg = probe_jmri_web_roster(f"http://127.0.0.1:{port}/json/roster")
-        if i == 0 or ok:
-            p_web, web_roster_ok, web_roster_count, web_roster_msg = port, ok, count, msg
-        if ok:
+
+def _probe_web(ports) -> Dict[str, Any]:
+    port, ok, count, msg = ports[0], False, 0, ""
+    for i, p in enumerate(ports):
+        r_ok, r_count, r_msg = probe_jmri_web_roster(f"http://127.0.0.1:{p}/json/roster")
+        if i == 0 or r_ok:
+            port, ok, count, msg = p, r_ok, r_count, r_msg
+        if r_ok:
             break
-    lap("web_roster")
+    return {"port": port, "ok": ok, "count": count, "msg": msg}
 
-    lnwi = probe_withrottle("192.168.7.1", 12090)
-    lap("lnwi")
-    roster_paths = autodetect_roster_paths()
-    lap("roster_files")
-    web_url = f"http://127.0.0.1:{p_web}/json/roster"
-    wifi_info = probe_wifi_networks()
-    lap("wifi")
-    fw_exists = check_firewall_rule_exists()
-    lap("firewall")
+
+def probe_all() -> Dict[str, Any]:
+    """Run all passive Layer 2, Layer 3, and Roster probes.
+
+    The probes do not depend on each other (apart from reading JMRI's files first, for its ports), so they run at the
+    same time: a refused connection on Windows takes about a second, and they would otherwise add up."""
+    timings: Dict[str, int] = {}                  # milliseconds per probe, for the program log
+
+    def timed(name: str, fn, *args):
+        t0 = time.monotonic()
+        try:
+            return fn(*args)
+        finally:
+            timings[name] = int((time.monotonic() - t0) * 1000)
+
+    jmri = timed("jmri_files", jmri_info.scan)    # read-only look at an installed JMRI; its ports are probed below
+    d = jmri_info.DEFAULT_PORTS
+    t_all = time.monotonic()
+    with ThreadPoolExecutor(max_workers=8, thread_name_prefix="setupprobe") as pool:
+        f_com = pool.submit(timed, "com", probe_com_ports, True)
+        f_l2 = pool.submit(timed, "l2_tcp", _probe_l2, _ports_to_try(jmri.ports["loconet_tcp"], d["loconet_tcp"]))
+        f_l3 = pool.submit(timed, "l3_jmri", _probe_l3, _ports_to_try(jmri.ports["withrottle"], d["withrottle"]))
+        f_web = pool.submit(timed, "web_roster", _probe_web, _ports_to_try(jmri.ports["web"], d["web"]))
+        f_lnwi = pool.submit(timed, "lnwi", probe_withrottle, "192.168.7.1", 12090)
+        f_roster = pool.submit(timed, "roster_files", autodetect_roster_paths)
+        f_wifi = pool.submit(timed, "wifi", probe_wifi_networks)
+        f_fw = pool.submit(timed, "firewall", check_firewall_rule_exists)
+        com_ports, l2, l3, web = f_com.result(), f_l2.result(), f_l3.result(), f_web.result()
+        lnwi, roster_paths, wifi_info, fw_exists = f_lnwi.result(), f_roster.result(), f_wifi.result(), f_fw.result()
+    timings["probes_total"] = int((time.monotonic() - t_all) * 1000)
 
     return {
         "com_ports": com_ports,
-        "jmri_tcp": {"host": "127.0.0.1", "port": p_l2, "ok": jmri_tcp_ok, "msg": jmri_tcp_msg},
+        "jmri_tcp": {"host": "127.0.0.1", "port": l2["port"], "ok": l2["ok"], "msg": l2["msg"]},
         "lnwi": {"host": "192.168.7.1", "port": 12090, **lnwi},
-        "jmri_wt": {"host": "127.0.0.1", "port": p_wt, **jmri_wt},
+        "jmri_wt": {"host": "127.0.0.1", "port": l3["port"], **l3["res"]},
         "wifi": wifi_info,
         "firewall_8080": fw_exists,
         "roster_paths": roster_paths,
         "jmri": jmri,
         "timings": timings,
         "web_roster": {
-            "url": web_url,
-            "port": p_web,
-            "ok": web_roster_ok,
-            "count": web_roster_count,
-            "msg": web_roster_msg,
+            "url": f"http://127.0.0.1:{web['port']}/json/roster",
+            "port": web["port"],
+            "ok": web["ok"],
+            "count": web["count"],
+            "msg": web["msg"],
         },
     }
 
@@ -396,6 +435,13 @@ def probe_all() -> Dict[str, Any]:
 def _state(d: Dict[str, Any]) -> str:
     d = d or {}
     return "verified" if d.get("ok") else "port-open-not-verified" if d.get("listening") else "not-found"
+
+
+def _l2_state(d: Dict[str, Any]) -> str:
+    d = d or {}
+    if d.get("ok"):
+        return "verified"
+    return "port-open-not-verified" if str(d.get("msg") or "").startswith("Port open") else "not-found"
 
 
 def probe_log_summary(res: Dict[str, Any]) -> str:
@@ -408,7 +454,7 @@ def probe_log_summary(res: Dict[str, Any]) -> str:
     return ("SETUP SCAN: layer2 com_ports=%d digitrax=%d digitrax_available=%d jmri_loconet_tcp=%s | "
             "layer3 lnwi=%s jmri_withrottle=%s | roster local_files=%d jmri_web=%s | firewall_8080=%s"
             % (len(ports), len(digitrax), len(digitrax_free),
-               "verified" if (res.get("jmri_tcp") or {}).get("ok") else "not-found",
+               _l2_state(res.get("jmri_tcp")),
                _state(res.get("lnwi")), _state(res.get("jmri_wt")),
                len(res.get("roster_paths", []) or []), ("reachable" if web.get("count") else "reachable-empty") if web.get("ok") else "not-found",
                "present" if res.get("firewall_8080") else "missing"))

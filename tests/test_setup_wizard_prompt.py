@@ -324,6 +324,13 @@ class EventLogTests(WizardCase):
         self.assertIn("SETUP SCAN:", text)                     # the existing summary lines are still written
         self.assertIn("PREFERRED SETUP: l2=ok l3=ok roster=ok all_ok=yes", text)
 
+    def test_com_port_summary_is_recorded_without_port_names(self):
+        self.result = scan_result(com_ports=[DIGITRAX, {"device": "COM9", "is_digitrax": False, "is_usb_serial": False,
+                                                        "accessible": False, "timed_out": True, "open_ms": 2500, "status": "x"}])
+        text = self.run_wizard()
+        self.assertIn("com_ports: total=2 digitrax=1 usb_serial=0 other=1 available=1 timed_out=1 slowest_ms=2500", text)
+        self.assertNotIn("COM9", "\n".join(l for l in text.splitlines() if "WIZARD[" in l))
+
     def test_jmri_file_report_is_written_once_per_opening(self):
         text = self.run_wizard()
         self.assertIn("JMRI FILES: stand-in line", text)

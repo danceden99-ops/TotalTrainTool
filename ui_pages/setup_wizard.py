@@ -641,6 +641,13 @@ def build(app_state):
                 return
             wlog.event("scan_done", ms=int((time.monotonic() - t0) * 1000),
                        **{"t_" + k: v for k, v in (res.get("timings") or {}).items()})
+            ports = res.get("com_ports") or []
+            wlog.event("com_ports", total=len(ports), digitrax=sum(1 for x in ports if x.get("is_digitrax")),
+                       usb_serial=sum(1 for x in ports if x.get("is_usb_serial") and not x.get("is_digitrax")),
+                       other=sum(1 for x in ports if not x.get("is_usb_serial")),
+                       available=sum(1 for x in ports if x.get("accessible")),
+                       timed_out=sum(1 for x in ports if x.get("timed_out")),
+                       slowest_ms=max([int(x.get("open_ms") or 0) for x in ports] or [0]))
             if trigger == "open":
                 # Once per opening: a read-only picture of JMRI's files, so the detection can be checked on a real install.
                 for line in await asyncio.to_thread(jmri_info.diagnostic_lines):

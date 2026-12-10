@@ -1,7 +1,9 @@
 """Wizard event logging and the JMRI structure report: what is written, and what must never be."""
 import logging
+import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -114,11 +116,11 @@ class StructureReportTests(unittest.TestCase):
                        "jmri-jmrix-loconet-loconetovertcp.port=1234", "jmri-web-server.port=12081",
                        "jmri-jmrit-roster.directory=preference:", "jmri-jmrit-roster.defaultOwner=<text:",
                        "WiThrottlePreferences@getPort=12091", "perform[class=x name=WiThrottleCreationAction",
-                       "connection[class=ConnectionConfigXml", "jmri-<node>/",
+                       "connection[class=jmri.jmrix.loconet.hexfile.configurexml.ConnectionConfigXml", "<node>/",
                        "withrottle<-throttle/WiThrottlePreferences.xml:getPort", "loconet_tcp<-profile.properties:",
                        "started-by-jmri=withrottle,web", "connection=simulator", "locos=2"):
             self.assertIn(expect, self.text, expect)
-        self.assertIn("connection[class=ConnectionConfig manufacturer=Digitrax systemPrefix=L]", self.text)
+        self.assertIn("connection[class=jmri.jmrix.loconet.pr3.ConnectionConfig manufacturer=Digitrax systemPrefix=L]", self.text)
 
     def test_nothing_found_is_reported_not_raised(self) -> None:
         lines = jmri_info.diagnostic_lines(home=self.home / "nowhere", env={}, program_dirs=[])
@@ -155,6 +157,99 @@ class StructureReportTests(unittest.TestCase):
         text = "\n".join(lines)
         self.assertIn("JMRI_PREFSDIR=set:%JMRI_PREFSDIR%", text)
         self.assertNotIn("Bobby", text)
+
+
+UUID_NODE = "c7a5bc49-8935-4330-9f24-0c481c7ae07a"
+
+
+class RealInstallLayoutTests(unittest.TestCase):
+    """Layouts seen in the first real DecoderPro log: a LaunchJMRI.exe install, a UUID node folder, a profiles.xml whose
+    paths are not what a plain absolute path lookup expects, and settings files with names JMRI chooses."""
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.home = self.root / "Bobby"
+        self.home.mkdir()
+        self.profile = make_profile(self.home, "My Secret Layout.jmri")
+        node = self.profile / "profile" / UUID_NODE
+        node.mkdir()
+        (node / "profile.xml").write_text('<auxiliary-configuration><connections><connection class="x.Y" port="COM7"/>'
+                                          '</connections></auxiliary-configuration>', encoding="utf-8")
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def report(self, **kw) -> str:
+        kw.setdefault("program_dirs", [])
+        return "\n".join(jmri_info.diagnostic_lines(home=self.home, env={"USERNAME": "Bobby"}, **kw))
+
+    def test_launchjmri_exe_alone_marks_an_install(self) -> None:
+        prog = self.root / "Program Files (x86)" / "JMRI"
+        prog.mkdir(parents=True)
+        (prog / "LaunchJMRI.exe").write_text("x")
+        self.assertEqual(jmri_info.find_install([prog]), str(prog))
+        self.assertIn("markers=LaunchJMRI.exe", self.report(program_dirs=[prog]))
+
+    def test_uuid_node_folder_is_masked_and_still_inspected(self) -> None:
+        text = self.report()
+        self.assertNotIn(UUID_NODE, text)
+        self.assertIn("profile/: <node>/ profile.properties profile.xml", text)
+        self.assertIn("profile/<node>/profile.xml: root=auxiliary-configuration", text)
+        self.assertNotIn("COM7", text)
+
+    def test_properties_file_names_are_shown_other_user_files_are_not(self) -> None:
+        (self.home / "JMRI" / "SomethingElse.properties").write_text("a=1\n", encoding="utf-8")
+        (self.home / "JMRI" / "Bobbys Panels.xml").write_text("<x/>", encoding="utf-8")
+        (self.home / "JMRI" / "MyScripts").mkdir()
+        text = self.report()
+        self.assertIn("SomethingElse.properties", text)
+        for private in ("Bobbys", "Panels", "MyScripts"):
+            self.assertNotIn(private, text)
+
+    def test_last_used_is_found_in_any_settings_properties_file(self) -> None:
+        make_profile(self.home, "Newer.jmri", roster="<roster-config/>")
+        (self.home / "JMRI" / "Whatever.properties").write_text("profile=My Secret Layout\n", encoding="utf-8")
+        old = self.profile / "profile" / "profile.properties"
+        os.utime(old, (time.time() - 9000, time.time() - 9000))
+        info = jmri_info.scan(home=self.home, program_dirs=[], env={})
+        self.assertEqual((info.profile_dir, info.profile_source), (str(self.profile), "last-used"))
+
+    def test_empty_app_settings_file_falls_back_to_newest(self) -> None:
+        (self.home / "JMRI" / "DecoderProConfig3.properties").write_text("#nothing here\n", encoding="utf-8")
+        info = jmri_info.scan(home=self.home, program_dirs=[], env={})
+        self.assertEqual(info.profile_source, "newest")
+        self.assertIn("0 keys", self.report())
+
+    def test_profiles_xml_relative_paths_are_resolved_against_the_settings_folder(self) -> None:
+        far = self.home / "JMRI" / "Sub" / "Elsewhere.jmri"
+        (far / "profile").mkdir(parents=True)
+        (far / "profile" / "profile.properties").write_text(PROPS, encoding="utf-8")
+        (self.home / "JMRI" / "profiles.xml").write_text(
+            '<profileConfig><profiles><profile id="Elsewhere.1a2b3c4d" path="Sub/Elsewhere.jmri"/></profiles>'
+            '<searchPaths><path default="true" path="."/></searchPaths></profileConfig>', encoding="utf-8")
+        found = {str(p) for p in jmri_info.list_profiles(self.home, {})}
+        self.assertTrue(any(Path(p).name == "Elsewhere.jmri" for p in found))
+        text = self.report()
+        self.assertIn("profiles.xml profile@path: ", text)
+        self.assertIn("absolute=no exists=yes is-profile=yes", text)
+        self.assertIn("profiles.xml profile id looks like: <name>.<8 hex>", text)
+        self.assertNotIn("Elsewhere", text)
+
+    def test_profiles_xml_that_names_nothing_usable_is_described_not_hidden(self) -> None:
+        (self.home / "JMRI" / "profiles.xml").write_text(
+            '<profileConfig><profiles><profile id="Gone.1a2b3c4d" path="C:\\Nowhere\\Gone.jmri"/></profiles></profileConfig>',
+            encoding="utf-8")
+        text = self.report()
+        self.assertIn("exists=no is-profile=no holds-profiles=no separators=backslash", text)
+        self.assertNotIn("Gone", text)                       # a profile's name stays private even when its path is wrong
+
+    def test_unrelated_xml_files_get_a_one_line_summary(self) -> None:
+        d = self.profile / "signal"
+        d.mkdir()
+        (d / "WarrantPreferences.xml").write_text("<w>" + "<a/>" * 300 + "</w>", encoding="utf-8")
+        line = next(l for l in self.report().splitlines() if "extra signal/WarrantPreferences.xml" in l)
+        self.assertLess(len(line), 200)
 
 
 if __name__ == "__main__":

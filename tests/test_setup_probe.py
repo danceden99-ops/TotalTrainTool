@@ -320,5 +320,82 @@ class ProbeAllDefaultPortTests(unittest.TestCase):
         self.assertEqual(sp._ports_to_try(1300, 1234), [1300, 1234])
 
 
+class ScanSpeedTests(unittest.TestCase):
+    """The first real log showed a 14 s scan: four COM ports opened one by one (10 s) and the network probes in a row."""
+
+    def test_a_slow_com_port_cannot_hold_up_the_scan(self) -> None:
+        import threading
+        import time
+        release = threading.Event()
+        fake_ports = [
+            SimpleNamespace(device="COM9", description="Bluetooth link", manufacturer="", product="", vid=None, hwid="BTHENUM"),
+            SimpleNamespace(device="COM5", description="Digitrax USB Serial", manufacturer="Digitrax", product="PR4", vid=0x04D8, hwid="USB VID:PID=04D8"),
+        ]
+
+        def opener(port, **kw):
+            if port == "COM9":
+                release.wait(1.5)                                   # a virtual port that takes its time
+            return SimpleNamespace(close=lambda: None)
+
+        fake_serial = SimpleNamespace(Serial=opener,
+                                      tools=SimpleNamespace(list_ports=SimpleNamespace(comports=lambda: fake_ports)))
+        mods = {"serial": fake_serial, "serial.tools": fake_serial.tools, "serial.tools.list_ports": fake_serial.tools.list_ports}
+        with patch.dict(sys.modules, mods), patch.object(setup_probe, "COM_OPEN_TIMEOUT", 0.3):
+            t0 = time.monotonic()
+            res = setup_probe.probe_com_ports(check_open=True)
+            took = time.monotonic() - t0
+        release.set()
+        self.assertLess(took, 1.0)
+        by = {r["device"]: r for r in res}
+        self.assertTrue(by["COM5"]["accessible"] and not by["COM5"]["timed_out"])
+        self.assertTrue(by["COM9"]["timed_out"] and not by["COM9"]["accessible"])
+        self.assertGreaterEqual(by["COM9"]["open_ms"], 250)
+        self.assertEqual(res[0]["device"], "COM5")                  # Digitrax still sorts first
+
+    def test_a_timed_out_digitrax_port_is_not_offered_as_available(self) -> None:
+        import threading
+        release = threading.Event()
+        fake_ports = [SimpleNamespace(device="COM5", description="Digitrax USB Serial", manufacturer="Digitrax", product="PR4",
+                                      vid=0x04D8, hwid="USB VID:PID=04D8")]
+        fake_serial = SimpleNamespace(Serial=lambda port, **kw: (release.wait(1.0), SimpleNamespace(close=lambda: None))[1],
+                                      tools=SimpleNamespace(list_ports=SimpleNamespace(comports=lambda: fake_ports)))
+        mods = {"serial": fake_serial, "serial.tools": fake_serial.tools, "serial.tools.list_ports": fake_serial.tools.list_ports}
+        with patch.dict(sys.modules, mods), patch.object(setup_probe, "COM_OPEN_TIMEOUT", 0.2):
+            res = setup_probe.probe_com_ports(check_open=True)
+        release.set()
+        self.assertFalse(res[0]["accessible"])
+        self.assertIn("Did not respond", res[0]["status"])
+
+    def test_probe_all_runs_the_independent_probes_together(self) -> None:
+        import time
+        import jmri_info
+
+        def slow(value):
+            def f(*a, **k):
+                time.sleep(0.4)
+                return value
+            return f
+
+        info = jmri_info.JmriInfo(installed=True, profile_found=True)
+        with patch.object(jmri_info, "scan", return_value=info), \
+             patch.object(setup_probe, "probe_com_ports", slow([])), \
+             patch.object(setup_probe, "probe_loconet_over_tcp", slow((False, "Not listening"))), \
+             patch.object(setup_probe, "probe_withrottle", slow({"ok": False, "listening": False, "msg": "Not listening"})), \
+             patch.object(setup_probe, "probe_jmri_web_roster", slow((False, 0, "refused"))), \
+             patch.object(setup_probe, "autodetect_roster_paths", slow([])), \
+             patch.object(setup_probe, "probe_wifi_networks", slow({})), \
+             patch.object(setup_probe, "check_firewall_rule_exists", slow(False)):
+            t0 = time.monotonic()
+            res = setup_probe.probe_all()
+            took = time.monotonic() - t0
+        self.assertLess(took, 1.3)                                  # one after another it would be over 3 s
+        for key in ("jmri_files", "com", "l2_tcp", "l3_jmri", "web_roster", "lnwi", "roster_files", "wifi", "firewall",
+                    "probes_total"):
+            self.assertIn(key, res["timings"])
+        self.assertLess(res["timings"]["probes_total"], 1300)
+        self.assertEqual(res["jmri_wt"]["port"], 12090)             # shapes the wizard reads are unchanged
+        self.assertEqual(res["web_roster"]["url"], "http://127.0.0.1:12080/json/roster")
+
+
 if __name__ == "__main__":
     unittest.main()

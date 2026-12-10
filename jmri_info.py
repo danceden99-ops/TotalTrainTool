@@ -17,7 +17,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 from wizard_log import redact_text
 
 DEFAULT_PORTS = {"loconet_tcp": 1234, "withrottle": 12090, "web": 12080}
-PROGRAM_MARKERS = ("DecoderPro.exe", "PanelPro.exe", "DecoderPro.bat", "PanelPro.bat", "jmri.jar")
+PROGRAM_MARKERS = ("LaunchJMRI.exe", "DecoderPro.exe", "PanelPro.exe", "DecoderPro.bat", "PanelPro.bat", "jmri.jar")
 # Start-up actions JMRI performs by itself, mapped to the server each one starts.
 STARTUP_SERVERS = {
     "WiThrottleCreationAction": "withrottle",
@@ -109,7 +109,7 @@ def find_install(candidates: Optional[Sequence[Path]] = None) -> str:
 
 
 # Per-application files in JMRI's settings folder. Each records which profile the application used last.
-APP_CONFIG_GLOBS = ("*ProConfig*.properties",)
+APP_CONFIG_GLOBS = ("*ProConfig*.properties", "*.properties")
 
 
 def _profile_bases(home: Path, env: Optional[Mapping[str, str]] = None) -> List[Path]:
@@ -128,13 +128,21 @@ def _profile_bases(home: Path, env: Optional[Mapping[str, str]] = None) -> List[
     return uniq
 
 
+_UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def _is_node_dir(d: Path) -> bool:
+    """A per-computer folder inside a profile's 'profile' folder: 'jmri-<node id>' or, in newer JMRI, a UUID."""
+    return (d.name.startswith("jmri-") or bool(_UUID.match(d.name))) and _safe_isdir(d)
+
+
 def _is_profile(d: Path) -> bool:
     return (d / "profile" / "profile.properties").is_file()
 
 
-def _profiles_xml_dirs(base: Path) -> List[Path]:
-    """Folders named in the settings folder's profiles.xml. Its exact layout is not documented, so every 'path'
-    attribute and every <path> element is taken: each is either a profile folder or a folder that holds profiles."""
+def _profiles_xml_items(base: Path) -> List[Tuple[str, str, str]]:
+    """(element, attribute, value) for every path-like value in the settings folder's profiles.xml: each 'path'
+    attribute, and the text of each <path> element. Its exact layout is not documented."""
     text = _read(base / "profiles.xml")
     if not text:
         return []
@@ -142,11 +150,23 @@ def _profiles_xml_dirs(base: Path) -> List[Path]:
         root = ET.fromstring(text)
     except ET.ParseError:
         return []
-    out: List[Path] = []
+    out: List[Tuple[str, str, str]] = []
     for el in root.iter():
-        for v in (el.get("path"), (el.text or "").strip() if _local(el.tag) == "path" else ""):
-            if v and len(v) < 520:
-                out.append(Path(v))
+        tag = _local(el.tag)
+        if el.get("path"):
+            out.append((tag, "path", el.get("path") or ""))
+        if tag == "path" and (el.text or "").strip():
+            out.append((tag, "text", (el.text or "").strip()))
+    return [i for i in out if 0 < len(i[2]) < 520]
+
+
+def _profiles_xml_dirs(base: Path) -> List[Path]:
+    """Folders named in profiles.xml: each is a profile folder or a folder that holds profiles. A relative path is
+    taken relative to the settings folder that holds the profiles.xml."""
+    out: List[Path] = []
+    for _tag, _attr, v in _profiles_xml_items(base):
+        p = Path(v)
+        out.append(p if p.is_absolute() else base / p)
     return out
 
 
@@ -211,11 +231,11 @@ def _app_config_files(home: Path, env: Optional[Mapping[str, str]]) -> List[Path
         try:
             if base.is_dir():
                 for g in APP_CONFIG_GLOBS:
-                    files += [f for f in base.glob(g) if f.is_file()]
+                    files += [f for f in base.glob(g) if f.is_file() and f not in files]
         except OSError:
             continue
     try:
-        files.sort(key=lambda f: f.stat().st_mtime, reverse=True)
+        files.sort(key=lambda f: ("proconfig" not in f.name.lower(), -f.stat().st_mtime))
     except OSError:
         return []
     return files
@@ -449,6 +469,9 @@ def build_advice(info: JmriInfo, probe: Dict[str, object]) -> List[Advice]:
     l3_up = bool((probe.get("jmri_wt") or {}).get("ok"))           # type: ignore[union-attr]
     web_up = bool((probe.get("web_roster") or {}).get("ok"))       # type: ignore[union-attr]
     ports = info.ports
+    l2_busy = port_busy("l2", probe.get("jmri_tcp") or {}) and not l2_up        # type: ignore[arg-type]
+    l3_busy = port_busy("l3", probe.get("jmri_wt") or {}) and not l3_up         # type: ignore[arg-type]
+    web_busy = port_busy("roster", probe.get("web_roster") or {}) and not web_up  # type: ignore[arg-type]
     out: List[Advice] = []
     if info.installed:
         out.append(Advice("general", "info", "JMRI is installed on this PC.", code="jmri_installed"))
@@ -465,6 +488,9 @@ def build_advice(info: JmriInfo, probe: Dict[str, object]) -> List[Advice]:
     if l2_up:
         out.append(Advice("l2", "ok", f"JMRI's LocoNetOverTcp server is running (port {ports['loconet_tcp']}). "
                                       "Choosing it lets JMRI and TotalTrainTool share the layout.", code="l2_server_running"))
+    elif l2_busy:
+        out.append(Advice("l2", "warn", _busy_detail("l2", int((probe.get("jmri_tcp") or {}).get("port") or ports["loconet_tcp"])),  # type: ignore[union-attr]
+                          code="l2_port_busy"))
     elif info.configured.get("loconet_tcp"):
         out.append(Advice("l2", "warn", f"JMRI is set to start its LocoNetOverTcp server (port {ports['loconet_tcp']}) "
                                         "but it is not answering. Start JMRI, wait for it to finish starting, then "
@@ -493,6 +519,9 @@ def build_advice(info: JmriInfo, probe: Dict[str, object]) -> List[Advice]:
     if l3_up:
         out.append(Advice("l3", "ok", f"JMRI's WiThrottle server is running (port {ports['withrottle']}). You can "
                                       "choose it below.", code="l3_server_running"))
+    elif l3_busy:
+        out.append(Advice("l3", "warn", _busy_detail("l3", int((probe.get("jmri_wt") or {}).get("port") or ports["withrottle"])),  # type: ignore[union-attr]
+                          code="l3_port_busy"))
     elif info.configured.get("withrottle"):
         out.append(Advice("l3", "warn", f"JMRI is set to start its WiThrottle server (port {ports['withrottle']}) but "
                                         "it is not answering. Start JMRI, wait for it to finish starting, then press "
@@ -512,7 +541,10 @@ def build_advice(info: JmriInfo, probe: Dict[str, object]) -> List[Advice]:
     elif info.roster_count:
         out.append(Advice("roster", "ok", f"JMRI's roster has {info.roster_count} locomotive"
                                           f"{'' if info.roster_count == 1 else 's'}.", code="roster_has_locos"))
-    if info.configured.get("web") and not web_up:
+    if web_busy:
+        out.append(Advice("roster", "warn", _busy_detail("roster", int((probe.get("web_roster") or {}).get("port") or ports["web"])),  # type: ignore[union-attr]
+                          code="web_port_busy"))
+    elif info.configured.get("web") and not web_up:
         out.append(Advice("roster", "warn", f"JMRI is set to start its web server (port {ports['web']}) but it is not "
                                             "answering, so the roster cannot be synced from it yet.", code="web_configured_not_answering"))
     return out
@@ -526,7 +558,7 @@ class ServiceStatus:
     key: str       # l2 | l3 | roster
     label: str     # shown to the user
     port: int
-    state: str     # ok | empty (roster answers but holds no locomotives) | not_answering | not_enabled | no_jmri
+    state: str     # ok | empty (roster answers but holds no locomotives) | port_busy (another program holds the port) | not_answering | not_enabled | no_jmri
     detail: str    # what is working or not, and what to do about it
     code: str = ""  # fixed word for the program log
 
@@ -571,6 +603,31 @@ _SERVICES = (("l2", "loconet_tcp", "jmri_tcp", "Layer 2: JMRI LocoNetOverTcp ser
              ("roster", "web", "web_roster", "Roster: JMRI web server"))
 
 
+def port_busy(key: str, p: Mapping[str, object]) -> bool:
+    """True if something accepted a connection on a service's port but is not that JMRI service: the port is taken by
+    another program (LM Studio's local server uses 1234, for example), so JMRI cannot start its own server there."""
+    msg = str(p.get("msg") or "")
+    if key == "l2":
+        return msg.startswith("Port open")
+    if key == "l3":
+        return bool(p.get("listening")) and not p.get("ok")
+    return "HTTP Error" in msg                       # an HTTP server answered but it is not JMRI's roster service
+
+
+def _busy_detail(key: str, port: int) -> str:
+    name = {"l2": "JMRI's LocoNetOverTcp server (it sent no LocoNet greeting)",
+            "l3": "JMRI's WiThrottle server (it sent no WiThrottle greeting)",
+            "roster": "JMRI's web server (it does not serve JMRI's roster)"}[key]
+    fix = {"l2": "Edit > Preferences > LocoNetOverTCP Server",
+           "l3": "Edit > Preferences > WiThrottle",
+           "roster": "Edit > Preferences > Web Server"}[key]
+    extra = " LM Studio's local server uses port 1234 by default." if key == "l2" and port == 1234 else ""
+    return ("Something else is already using port %d and it is not %s.%s While it holds the port JMRI cannot start its own "
+            "server there (JMRI's Help > System Console shows 'Address already in use'). Fix: close or re-port the other program, "
+            "or change the port in JMRI (%s), restart JMRI and press Re-scan. TotalTrainTool reads JMRI's port from its files."
+            % (port, name, extra, fix))
+
+
 def preferred_setup_status(info: JmriInfo, probe: Mapping[str, object]) -> PreferredSetup:
     """What works and what does not, for the preferred setup. `probe` is setup_probe.probe_all()'s result: a service
     counts as working only if it answered the wizard's own passive check, whatever the JMRI files say."""
@@ -589,6 +646,9 @@ def preferred_setup_status(info: JmriInfo, probe: Mapping[str, object]) -> Prefe
             if key == "roster":
                 n = int(p.get("count") or 0)                                            # type: ignore[union-attr]
                 detail = f"Working (port {port}, {n} locomotive{'' if n == 1 else 's'})."
+        elif port_busy(key, p):
+            state, code = "port_busy", f"{key}_port_busy"
+            detail = _busy_detail(key, port)
         elif not info.present:
             state, code = "no_jmri", f"{key}_no_jmri"
             detail = ("Not answering, and JMRI was not found on this PC. If JMRI is installed somewhere unusual, "
@@ -700,6 +760,8 @@ def _xml_report(path: Path) -> List[str]:
         if tag in _CLASS_ATTRS:
             def one(a: str) -> str:
                 v = el.get(a) or ""
+                if a == "class" and tag == "connection":
+                    return v[:120]
                 if a in ("class", "name"):
                     return v.rsplit(".", 1)[-1]
                 return v if a in ("manufacturer", "systemPrefix", "type") and _PLAIN_ATTR.match(v) else _show(v)
@@ -732,6 +794,21 @@ def _names(d: Path, mask) -> List[str]:
         return []
 
 
+def _profiles_xml_id_shapes(base: Path) -> List[str]:
+    """How each profile's 'id' attribute in profiles.xml is shaped, without the name: 'Name.1a2b3c4d' or other."""
+    text = _read(base / "profiles.xml")
+    try:
+        root = ET.fromstring(text) if text else None
+    except ET.ParseError:
+        return []
+    out: List[str] = []
+    for el in (root.iter() if root is not None else []):
+        v = el.get("id")
+        if v is not None:
+            out.append("<name>.<8 hex>" if re.fullmatch(r".+\.[0-9a-fA-F]{8}", v) else "<text:%d>" % len(v))
+    return out[:6]
+
+
 def _diag_collect(home: Path, env: Mapping[str, str], program_dirs: Optional[Sequence[Path]]) -> List[str]:
     out: List[str] = []
     add = out.append
@@ -760,7 +837,7 @@ def _diag_collect(home: Path, env: Mapping[str, str], program_dirs: Optional[Seq
             return "<profile#%d>%s" % (pidx[os.path.normcase(os.path.normpath(str(c)))], ".jmri" if c.name.lower().endswith(".jmri") else "")
         if _safe_isdir(c) and _is_profile(c):
             return "<profile>"
-        if _KNOWN_SETTINGS_NAMES.match(c.name):
+        if _KNOWN_SETTINGS_NAMES.match(c.name) or (c.suffix.lower() == ".properties" and not _safe_isdir(c)):
             return c.name + ("/" if _safe_isdir(c) else "")
         return ("<dir>" if _safe_isdir(c) else "<file%s>" % (c.suffix.lower() or "")) 
 
@@ -774,9 +851,21 @@ def _diag_collect(home: Path, env: Mapping[str, str], program_dirs: Optional[Seq
         if px.is_file():
             for line in _xml_report(px):
                 add("profiles.xml: " + line)
-            extra = _profiles_xml_dirs(b)
-            add("profiles.xml names %d folders, %d of them profiles or holding profiles"
-                % (len(extra), sum(1 for e in extra if _safe_isdir(e) and (_is_profile(e) or any(_is_profile(c) for c in _safe_children(e))))))
+            for tag, attr, val in _profiles_xml_items(b):
+                p = Path(val)
+                target = p if p.is_absolute() else b / p
+                is_prof, holds = _safe_isdir(target) and _is_profile(target), any(_is_profile(c) for c in _safe_children(target))
+                if tag == "profile" or is_prof:
+                    # The last part of a profile's path is the profile's own name: never written, found or not.
+                    head, _sep, last = val.rstrip("\\/").rpartition("\\" if "\\" in val else "/")
+                    shown = (redact_text(head, home, env) + (_sep or "")) + "<profile>" + (".jmri" if last.lower().endswith(".jmri") else "")
+                else:
+                    shown = redact_text(val, home, env)
+                add("profiles.xml %s@%s: %s absolute=%s exists=%s is-profile=%s holds-profiles=%s separators=%s"
+                    % (tag, attr, shown, "yes" if p.is_absolute() else "no", "yes" if _safe_isdir(target) else "no",
+                       "yes" if is_prof else "no", "yes" if holds else "no", "backslash" if "\\" in val else "slash" if "/" in val else "none"))
+            for el in _profiles_xml_id_shapes(b):
+                add("profiles.xml profile id looks like: " + el)
     for f in _app_config_files(home, env)[:6]:
         add("app-settings-file %s" % f.name)
         for line in _props_report(f):
@@ -797,17 +886,17 @@ def _diag_collect(home: Path, env: Mapping[str, str], program_dirs: Optional[Seq
 
     def inside(c: Path) -> str:
         name = c.name
-        if name.startswith("jmri-") and _safe_isdir(c):
-            return "jmri-<node>/"
+        if _is_node_dir(c):
+            return "<node>/"
         return name + ("/" if _safe_isdir(c) else "")
 
     add("profile-folder: " + " ".join(_names(prof, inside)[:60]))
     pdir = prof / "profile"
     add("profile/: " + " ".join(_names(pdir, inside)[:60]))
-    nodes = [c for c in _safe_children(pdir) if c.name.startswith("jmri-") and _safe_isdir(c)]
+    nodes = [c for c in _safe_children(pdir) if _is_node_dir(c)]
     for n in nodes[:3]:
-        add("profile/jmri-<node>/: " + " ".join(sorted(c.name for c in _safe_children(n))[:40]))
-    for sub in sorted((c for c in _safe_children(prof) if _safe_isdir(c) and c.name != "profile" and not c.name.startswith("jmri-")),
+        add("profile/<node>/: " + " ".join(sorted(c.name for c in _safe_children(n))[:40]))
+    for sub in sorted((c for c in _safe_children(prof) if _safe_isdir(c) and c.name != "profile" and not _is_node_dir(c)),
                       key=lambda c: c.name)[:12]:
         add("%s/: %s" % (sub.name, " ".join(sorted(c.name for c in _safe_children(sub))[:30])))
 
@@ -817,13 +906,13 @@ def _diag_collect(home: Path, env: Mapping[str, str], program_dirs: Optional[Seq
     xmls = [pdir / "profile.xml"] + [n / "profile.xml" for n in nodes[:3]] + [prof / "throttle" / "WiThrottlePreferences.xml"]
     for x in xmls:
         if x.is_file():
-            label = "profile/%s%s" % ("jmri-<node>/" if x.parent.name.startswith("jmri-") else "", x.name) if x.name == "profile.xml" else "throttle/" + x.name
+            label = "profile/%s%s" % ("<node>/" if _is_node_dir(x.parent) else "", x.name) if x.name == "profile.xml" else "throttle/" + x.name
             for line in _xml_report(x):
                 add("%s: %s" % (label, line))
     # Every other XML or properties file in the profile (one level), because the server settings may live in any of them.
     seen = set(str(x) for x in xmls) | {str(pdir / "profile.properties")}
     others: List[Path] = []
-    for d in [prof] + [c for c in _safe_children(prof) if _safe_isdir(c) and not c.name.startswith("jmri-") and c.name != "profile"]:
+    for d in [prof] + [c for c in _safe_children(prof) if _safe_isdir(c) and not _is_node_dir(c) and c.name != "profile"]:
         others += [c for c in _safe_children(d) if c.is_file() and c.suffix.lower() in (".xml", ".properties") and str(c) not in seen
                    and c.name.lower() != "roster.xml"]
     for o in sorted(others)[:20]:
@@ -831,7 +920,10 @@ def _diag_collect(home: Path, env: Mapping[str, str], program_dirs: Optional[Seq
         if o.suffix.lower() == ".properties":
             add("extra %s: %s" % (rel, " ".join(_props_report(o)[:30])))
         else:
-            add("extra %s: %s" % (rel, " | ".join(_xml_report(o)[:4])))
+            rep_lines = _xml_report(o)
+            hints = [l for l in rep_lines if l.startswith("port-like=")]
+            add("extra %s: %s" % (rel, (rep_lines[0].split(" elements=")[0] + " elements=%d" % len(rep_lines[0].split()) if rep_lines else "")
+                                  + ((" | " + hints[0]) if hints else "")))
 
     # --- what the parser concluded
     info = read_profile(chosen_profile)
