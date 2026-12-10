@@ -494,7 +494,7 @@ public sealed class MainForm : Form
             sb.AppendLine("USB 3 link power management (battery):    " + Usb3LinkPm.Describe(_lpm.Dc));
         }
         sb.AppendLine();
-        sb.AppendLine("USB hubs (" + _hubs.Count + "):");
+        sb.AppendLine("USB controllers and hubs (" + _hubs.Count + "):");
         foreach (UsbHub h in _hubs)
             sb.AppendLine($"  [{h.HubType}] {h.Label} | may turn off: {h.PowerOffText} | {h.DeviceId}");
 
