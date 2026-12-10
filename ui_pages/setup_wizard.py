@@ -619,15 +619,21 @@ def build(app_state):
 
         def _pref_continue() -> None:
             st, plan = pref_state["status"], pref_state["plan"]
+            core = st is not None and jmri_info.core_ok(st)
+            choice = "continue_jmri" if core else "direct_attach"
             if st is not None:
-                log.info(jmri_info.preferred_log_line(st, "direct_attach"))
+                log.info(jmri_info.preferred_log_line(st, choice))
             pref_state["continued"] = True
-            wlog.event("prompt_choice", choice="direct_attach")
-            if plan is not None:
+            wlog.event("prompt_choice", choice=choice)
+            if plan is not None and not core:
                 _apply_direct_attach_plan(plan)
             pref.close()
-            ui.notify("Continuing without JMRI's services. Review each step: the Layer 2 and Layer 3 choices were set "
-                      "for direct DCS52 USB and LNWI where possible.", type="info", timeout=10000)
+            if core:
+                ui.notify("Continuing with JMRI's Layer 2 and Layer 3 services. The roster is empty until locomotives are "
+                          "added in DecoderPro.", type="info", timeout=10000)
+            else:
+                ui.notify("Continuing without JMRI's services. Review each step: the Layer 2 and Layer 3 choices were set "
+                          "for direct DCS52 USB and LNWI where possible.", type="info", timeout=10000)
 
         async def run_probes(trigger: str = "rescan") -> None:
             probe_status_lbl.set_text("Probing COM ports, LocoNetOverTcp, LNWI/WiThrottle, and JMRI Roster...")

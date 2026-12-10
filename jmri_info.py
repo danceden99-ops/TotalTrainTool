@@ -672,6 +672,13 @@ class DirectAttachPlan:
     notes: List[str] = field(default_factory=list)
 
 
+def core_ok(status: PreferredSetup) -> bool:
+    """Layer 2 and Layer 3 are both served by JMRI. An empty roster alone does not stop the preferred setup: it fills in
+    once locomotives are added in DecoderPro."""
+    by = {s.key: s for s in status.services}
+    return bool(by.get("l2") and by.get("l3") and by["l2"].working and by["l3"].working)
+
+
 def direct_attach_plan(status: PreferredSetup, probe: Mapping[str, object]) -> DirectAttachPlan:
     """The alternate setup, for only the layers JMRI is not serving: Layer 2 straight from the DCS52's USB port, Layer 3
     from the Digitrax LNWI over Wi-Fi. The roster has no direct alternative (a roster file is used if one was found)."""

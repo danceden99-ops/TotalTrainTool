@@ -27,6 +27,9 @@ def build(on_rescan: Callable, on_quit: Callable, on_continue: Callable):
                                      on_click=on_continue).props("no-caps")
 
     def render(status: jmri_info.PreferredSetup, plan: jmri_info.DirectAttachPlan) -> None:
+        jmri_core = jmri_info.core_ok(status)
+        continue_btn.set_text("Continue with JMRI's services" if jmri_core else "Continue with direct DCS52 USB / LNWI")
+        continue_btn.props("icon=check" if jmri_core else "icon=usb")
         body.clear()
         with body:
             if not status.jmri_present:
@@ -43,7 +46,10 @@ def build(on_rescan: Callable, on_quit: Callable, on_continue: Callable):
                         ui.label(s.detail).classes("text-xs text-slate-300")
         plan_box.clear()
         with plan_box:
-            ui.label("If you continue without JMRI's services:").classes("text-xs font-bold text-slate-200")
+            ui.label("If you continue with JMRI's services:" if jmri_core
+                     else "If you continue without JMRI's services:").classes("text-xs font-bold text-slate-200")
+            if jmri_core:
+                ui.label("• Layer 2 and Layer 3 will be read from JMRI. Nothing about them changes.").classes("text-xs text-slate-300")
             if not status.failing:
                 ui.label("• Nothing to change: everything is served by JMRI.").classes("text-xs text-slate-300")
             for note in plan.notes:

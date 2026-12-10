@@ -263,6 +263,16 @@ class PromptTests(WizardCase):
         self.press("Continue with direct DCS52 USB / LNWI")
         self.assertEqual((self.l2_mode.value, self.l3_choice.value), ("loconet_over_tcp", "lnwi"))
 
+    def test_layers_2_and_3_served_offers_to_continue_with_jmri(self):
+        self.result = scan_result(l2=True, l3=True)                      # only the roster is missing
+        with self.assertLogs("totaltraintool", "INFO") as cm:
+            self.open_wizard()
+            self.assertTrue(self.prompt.value)
+            self.press("Continue with JMRI's services")
+        self.assertIn("prompt_choice: choice=continue_jmri", "\n".join(cm.output))
+        self.assertFalse(self.prompt.value)
+        self.assertEqual((self.l2_mode.value, self.l3_choice.value), ("loconet_over_tcp", "jmri"))
+
     def test_quit_closes_the_wizard_without_saving(self):
         self.open_wizard()
         self.press("Quit setup so I can set up JMRI")
