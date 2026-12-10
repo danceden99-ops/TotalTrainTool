@@ -204,6 +204,18 @@ Open `http://<pc-ip>:8080` in **Safari**, tap **Share → Add to Home Screen**. 
 
 ---
 
+## Companion Utility: USB_Power_Checker
+
+**`USB_Power_Checker.exe`** is a small separate Windows utility (it is not part of `TotalTrainTool.zip` and TotalTrainTool does not need it) for making the DCS52 USB connection more stable. Run it as administrator. It:
+
+* lists every USB root hub and generic USB hub and shows, and lets you change, **Allow the computer to turn off this device to save power**;
+* shows and changes the Windows power plan settings **USB selective suspend** and **USB 3 Link Power Management**;
+* finds train equipment (DCS52, NCE USB interface, LocoBuffer-USB/NG, Lenz LI-USB, and any USB-serial/COM device) and shows which USB hub it is plugged into, so you can see whether Windows may power that hub down.
+
+Download `USB_Power_Checker.exe` from the Assets list of a [release](https://github.com/danceden99-ops/TotalTrainTool/releases). Source is in [`tools/USB_Power_Checker`](tools/USB_Power_Checker) (C# / .NET 8; build with `build.bat`). After changing settings, unplug and re-plug the DCS52 USB cable.
+
+---
+
 ## Connection Topologies & Available Data (USB vs. Wi-Fi)
 
 You do **not** need to connect your Windows PC via both DCS52 USB and LNWI Wi-Fi at the same time. **TotalTrainTool** adapts to whichever connection mode(s) you enable in the runtime **Setup** dialog.

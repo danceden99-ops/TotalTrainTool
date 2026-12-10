@@ -41,6 +41,12 @@ jobs:
           pyinstaller --onedir --name TotalTrainTool --collect-all nicegui --hidden-import _secrets --collect-submodules pystray --clean app.py
           Compress-Archive -Path dist/TotalTrainTool/* -DestinationPath dist/TotalTrainTool.zip -Force
 
+      - name: Build USB_Power_Checker (separate single-file exe, .NET 8)
+        # Never blocks the TotalTrainTool release: if this step fails, the release is still published without the exe.
+        continue-on-error: true
+        working-directory: tools/USB_Power_Checker
+        run: dotnet publish -c Release -r win-x64 -o "${{ github.workspace }}/dist/usb_power_checker"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -50,3 +56,4 @@ jobs:
             doc/TotalTrainTool End-User Testing & Data Collection Guide.pdf
             doc/JMRI DecoderPro Setup Guide for TotalTrainTool.pdf
             doc/Windows USB setup recommendations for program stability.pdf
+            dist/usb_power_checker/USB_Power_Checker.exe

@@ -1,0 +1,132 @@
+using System.Management;
+using System.Text.RegularExpressions;
+
+namespace USB_Power_Checker;
+
+/// <summary>
+/// Finds USB root hubs and generic USB hubs and reads/writes the Device Manager
+/// "Power Management > Allow the computer to turn off this device to save power" checkbox.
+/// That checkbox is exposed by Windows through the WMI class root\wmi : MSPower_DeviceEnable.
+/// </summary>
+public static class UsbHubScanner
+{
+    private static readonly Regex InstanceSuffix = new(@"_\d+$", RegexOptions.Compiled);
+
+    private static string NormalizeInstanceName(string instanceName) =>
+        InstanceSuffix.Replace(instanceName, "").ToUpperInvariant();
+
+    /// <summary>Returns every USB hub currently present, with its power-off checkbox state.</summary>
+    public static List<UsbHub> Scan()
+    {
+        var power = ReadPowerMap();
+        var hubs = new List<UsbHub>();
+
+        using var searcher = new ManagementObjectSearcher(
+            @"root\cimv2",
+            "SELECT Name, DeviceID, Service, Status FROM Win32_PnPEntity WHERE PNPClass = 'USB'");
+
+        foreach (ManagementBaseObject obj in searcher.Get())
+        {
+            using (obj)
+            {
+                string id = obj["DeviceID"] as string ?? "";
+                string name = obj["Name"] as string ?? "";
+                string service = obj["Service"] as string ?? "";
+                string status = obj["Status"] as string ?? "";
+
+                bool isRoot = id.StartsWith(@"USB\ROOT_HUB", StringComparison.OrdinalIgnoreCase);
+                bool isHub = isRoot
+                    || service.Equals("USBHUB", StringComparison.OrdinalIgnoreCase)
+                    || service.Equals("USBHUB3", StringComparison.OrdinalIgnoreCase)
+                    || name.Contains("hub", StringComparison.OrdinalIgnoreCase);
+                if (!isHub) continue;
+
+                var hub = new UsbHub
+                {
+                    DeviceId = id,
+                    Name = name,
+                    Status = status,
+                    HubType = isRoot ? "Root Hub"
+                        : name.Contains("generic", StringComparison.OrdinalIgnoreCase) ? "Generic Hub"
+                        : "USB Hub"
+                };
+
+                hub.PowerOff = power.TryGetValue(id.ToUpperInvariant(), out bool enabled)
+                    ? (enabled ? PowerOffState.Allowed : PowerOffState.Blocked)
+                    : PowerOffState.NotSupported;
+
+                hubs.Add(hub);
+            }
+        }
+
+        return hubs
+            .OrderBy(h => h.HubType == "Root Hub" ? 0 : 1)
+            .ThenBy(h => h.Name, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(h => h.DeviceId, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+    }
+
+    /// <summary>Sets the "allow the computer to turn off this device" checkbox. Returns null on success, else an error text.</summary>
+    public static string? SetAllowPowerOff(UsbHub hub, bool allow)
+    {
+        if (hub.PowerOff == PowerOffState.NotSupported)
+            return "no power management entry for this device";
+
+        try
+        {
+            string wanted = hub.DeviceId.ToUpperInvariant();
+            bool found = false;
+
+            using var searcher = new ManagementObjectSearcher(@"root\wmi", "SELECT * FROM MSPower_DeviceEnable");
+            foreach (ManagementObject obj in searcher.Get())
+            {
+                using (obj)
+                {
+                    string inst = obj["InstanceName"] as string ?? "";
+                    if (NormalizeInstanceName(inst) != wanted) continue;
+
+                    obj["Enable"] = allow;
+                    obj.Put();
+                    found = true;
+                }
+            }
+
+            if (!found) return "WMI power entry not found";
+
+            // Read back to verify the change really stuck.
+            bool? now = ReadPowerMap().TryGetValue(wanted, out bool v) ? v : null;
+            if (now != allow) return "Windows did not accept the change (a driver may be overriding it)";
+
+            hub.PowerOff = allow ? PowerOffState.Allowed : PowerOffState.Blocked;
+            return null;
+        }
+        catch (Exception ex)
+        {
+            return ex.Message;
+        }
+    }
+
+    /// <summary>Map of upper-case PnP device ID -> "Enable" (true = computer may turn the device off).</summary>
+    private static Dictionary<string, bool> ReadPowerMap()
+    {
+        var map = new Dictionary<string, bool>();
+        try
+        {
+            using var searcher = new ManagementObjectSearcher(@"root\wmi", "SELECT InstanceName, Enable FROM MSPower_DeviceEnable");
+            foreach (ManagementBaseObject obj in searcher.Get())
+            {
+                using (obj)
+                {
+                    string inst = obj["InstanceName"] as string ?? "";
+                    if (inst.Length == 0 || obj["Enable"] is not bool enable) continue;
+                    map[NormalizeInstanceName(inst)] = enable;
+                }
+            }
+        }
+        catch
+        {
+            // Leave map empty: all hubs will show "Not available".
+        }
+        return map;
+    }
+}
