@@ -613,7 +613,7 @@ def main_page() -> None:
             ui.tooltip("Check for updates on GitHub")
         ui.button("Submit Logs", icon="upload_file", on_click=submit_logs.open) \
             .props("flat align=left no-caps").classes("w-full text-sky-300")
-        tech_switch = ui.switch("Technician view", value=st.cfg.ui_mode == "technician",
+        ui.switch("Technician view", value=st.cfg.ui_mode == "technician",
                                 on_change=lambda e: set_mode(bool(e.value)))
 
     # ------------------------------------------------------------------ bottom bar (compact layout only)

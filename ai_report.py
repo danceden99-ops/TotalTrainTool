@@ -4,13 +4,12 @@ Everything here runs on this PC from the digest, events and alerts the Analysis 
 sent anywhere. Text is passed through the same scrub as the Gemini prompt (IP addresses, paths, Wi-Fi names, keys).
 """
 import re
-from collections import Counter
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import List, Optional
 
 import ai_digest as ad
-from docx_writer import Doc, SEV_FILL, TEXT_W
+from docx_writer import Doc, SEV_FILL
 
 MAX_ALERT_ROWS = 40          # alerts listed in the alert table
 MAX_DETAIL_ALERTS = 10       # alerts that get their own "what happened around it" table

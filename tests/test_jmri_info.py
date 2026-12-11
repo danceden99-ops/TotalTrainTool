@@ -74,7 +74,7 @@ class ProfileTests(unittest.TestCase):
 
     def test_newest_profile_wins(self) -> None:
         old = make_profile(self.home, "Old.jmri")
-        new = make_profile(self.home, "New.jmri", roster="<roster-config/>")
+        make_profile(self.home, "New.jmri", roster="<roster-config/>")
         os.utime(old / "profile" / "profile.properties", (time.time() - 1000, time.time() - 1000))
         info = jmri_info.scan(home=self.home, program_dirs=[])
         self.assertTrue(info.profile_dir.endswith("New.jmri"))

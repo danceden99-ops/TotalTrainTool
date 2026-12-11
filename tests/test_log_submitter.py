@@ -128,6 +128,7 @@ class LogSubmitterTests(unittest.TestCase):
                 zip_bytes=b"PK\x03\x04dummyzip",
                 zip_filename="logs.zip",
                 included_files=["dcc_session.csv"],
+                api_key="test-key",                  # the real key lives in _secrets.py, which only the release build has
             )
         self.assertTrue(ok)
         self.assertIn("successfully", msg)

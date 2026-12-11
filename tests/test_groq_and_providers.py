@@ -2,7 +2,6 @@
 that ai_client now keeps for troubleshooting. All network traffic is faked."""
 import io
 import json
-import logging
 import sys
 import unittest
 import urllib.error

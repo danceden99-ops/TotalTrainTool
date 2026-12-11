@@ -422,8 +422,6 @@ class EventLogTests(WizardCase):
 
     def test_finish_failure_is_logged(self):
         self.open_wizard()
-        self.cfg.__class__.l2_mode  # config object is real; make saving fail
-        import config
         def broken(cfg):
             raise OSError("disk full at C:\\Users\\Bobby\\x")
         self.sw.save_config = broken

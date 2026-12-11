@@ -196,7 +196,7 @@ def _trim_text_tail(raw_bytes: bytes, target_bytes: int, is_csv: bool) -> bytes:
 
     header = lines[0] if (is_csv and len(lines) > 1) else ""
     body_lines = lines[1:] if header else lines
-    notice = f"# [TRIMMED TO FIT 4.5MB LIMIT - KEEPING MOST RECENT ENTRIES]\n"
+    notice = "# [TRIMMED TO FIT 4.5MB LIMIT - KEEPING MOST RECENT ENTRIES]\n"
     budget = target_bytes - len(header.encode("utf-8")) - len(notice.encode("utf-8"))
     if budget <= 0:
         return (header + notice).encode("utf-8")[:target_bytes]

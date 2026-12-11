@@ -1,5 +1,4 @@
 """Wizard event logging and the JMRI structure report: what is written, and what must never be."""
-import logging
 import os
 import sys
 import tempfile

@@ -9,7 +9,7 @@ from datetime import datetime
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
 import l3_parser
-from loconet_decoder import LocoNetDecoder, PacketEvent, Signal
+from loconet_decoder import LocoNetDecoder, PacketEvent
 
 SEV_RANK = {"info": 0, "warning": 1, "critical": 2}
 

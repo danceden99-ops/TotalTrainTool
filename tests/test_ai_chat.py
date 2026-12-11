@@ -9,7 +9,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import ai_chat
 import ai_client
-import ai_digest as ad
 
 
 def reply(text="An answer", truncated=False):

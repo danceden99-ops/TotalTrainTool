@@ -5,7 +5,6 @@ only when the user clicks the matching button. Passwords are used for one `netsh
 """
 import json
 import logging
-import os
 import socket
 import re
 import subprocess

@@ -3,7 +3,6 @@
 Run from the project folder:   python -m unittest discover -s tests -v
 No NiceGUI / pyserial needed.
 """
-import json
 import sys
 import tempfile
 import unittest

@@ -1,7 +1,7 @@
 """Overview (home): glanceable cards plus a compact 'Recent Alerts' strip at the bottom."""
 from nicegui import ui
 
-from .common import SEV_ICON, SEV_TEXT, fmt_age
+from .common import SEV_ICON, SEV_TEXT
 
 
 def build(app, shell):

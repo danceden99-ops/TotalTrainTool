@@ -1,7 +1,7 @@
 """Alerts page: full filterable history, acknowledgement, details and sound settings."""
 from nicegui import ui
 
-from .common import SEV_ICON, SEV_RANK, SEV_TEXT, Selection
+from .common import Selection
 
 SOUND_JS = {
     "info": [660],
@@ -38,7 +38,7 @@ def build(app, shell):
             ui.button("Clear history", icon="delete_sweep", on_click=lambda: log.clear()).props("dense flat")
 
         with ui.row().classes("w-full items-center gap-3"):
-            sound_sw = ui.switch("Browser beep on new alerts", value=shell.sound_enabled,
+            ui.switch("Browser beep on new alerts", value=shell.sound_enabled,
                                  on_change=lambda e: setattr(shell, "sound_enabled", bool(e.value)))
             ui.select({"info": "Info and above", "warning": "Warning and above", "critical": "Critical only"},
                       value=app.cfg.alert_sound_min_severity, label="Beep threshold",

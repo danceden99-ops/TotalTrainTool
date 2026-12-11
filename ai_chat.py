@@ -8,7 +8,7 @@ the question; later messages carry only what the user types. History is kept in 
 button; a transcript is written to disk only when the user presses Save transcript.
 """
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
