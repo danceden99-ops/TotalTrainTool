@@ -27,6 +27,7 @@ class SlotState:
     direction: str = "FWD"
     functions: str = ""
     last_seen: str = "-"
+    address_known: bool = False
 
 
 @dataclass
@@ -438,6 +439,7 @@ class LocoNetDecoder:
                     direction="REV" if (dirf & 0x20) else "FWD",
                     functions=self._parse_dirf_funcs(dirf),
                     last_seen=ts,
+                    address_known=True,
                 )
                 self._note_slot_change(slot, old, self.slots[slot])
 

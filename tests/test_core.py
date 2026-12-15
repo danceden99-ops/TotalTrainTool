@@ -532,7 +532,15 @@ class PreAcquiredSlotTests(Base):
         self.feed(slot_read(12, 4014))
         s = self.dec.slots[12]
         self.assertEqual(s.address, 4014)
+        self.assertTrue(s.address_known)
         self.assertEqual(self.dec.active_slot_count, 1)
+
+    def test_analog_loco_zero_distinguished_from_unknown(self):
+        self.feed(pkt(0xA0, 18, 5))
+        self.assertFalse(self.dec.slots[18].address_known)
+        self.feed(slot_read(19, 0))
+        self.assertEqual(self.dec.slots[19].address, 0)
+        self.assertTrue(self.dec.slots[19].address_known)
 
 
 if __name__ == "__main__":

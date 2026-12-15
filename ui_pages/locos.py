@@ -29,13 +29,18 @@ def slot_rows(app, shell) -> List[dict]:
         entry = roster.lookup(s.address) if (s.address > 0 and roster.count) else None
         mism = app.engine.mismatch.get(s.address, "") if s.address else ""
         selected = shell.selection.kind == "loco" and s.address > 0 and shell.selection.value == s.address
+        if entry:
+            disp_name = entry.display_name
+        elif s.status != "Free" and s.address == 0:
+            disp_name = "Analog / DC (Loco 0)" if s.address_known else "(addr unknown)"
+        else:
+            disp_name = ""
+        addr_val = s.address if s.address > 0 else (0 if (s.status != "Free" and s.address_known) else ("?" if s.status != "Free" else ""))
         rows.append({
             "slot": s.slot,
             "thumb": f"/roster_img/{s.address}" if (entry and entry.image_path) else "",
-            "name": ("> " if selected else "") + (
-                entry.display_name if entry else ("(addr unknown)" if s.status != "Free" and s.address == 0 else "")
-            ),
-            "address": s.address or ("?" if s.status != "Free" else ""),
+            "name": ("> " if selected else "") + disp_name,
+            "address": addr_val,
             "status": s.status, "consist": s.consist, "speed_steps": s.speed_steps,
             "direction": s.direction, "speed": s.speed,
             "functions": _fmt_funcs(entry, s.functions),

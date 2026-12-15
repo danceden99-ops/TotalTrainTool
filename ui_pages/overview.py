@@ -103,10 +103,18 @@ def build(app, shell):
         for s in d.slots.values():
             if s.status == "In-Use":
                 zone = d.loco_zone.get(s.address) if s.address > 0 else None
-                name = app.name_for(str(s.address)) if s.address > 0 else f"Slot {s.slot} (addr unknown)"
+                if s.address > 0:
+                    name = app.name_for(str(s.address)) or "-"
+                    addr = s.address
+                elif s.address_known:
+                    name = "Analog / DC (Loco 0)"
+                    addr = 0
+                else:
+                    name = f"Slot {s.slot} (addr unknown)"
+                    addr = "?"
                 rows.append({
-                    "slot": s.slot, "name": name or "-",
-                    "address": s.address if s.address > 0 else "?",
+                    "slot": s.slot, "name": name,
+                    "address": addr,
                     "speed": s.speed, "direction": s.direction, "consist": s.consist,
                     "zone": zone if zone else "-",
                 })
