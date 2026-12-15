@@ -109,3 +109,31 @@ class ScreenViewTests(unittest.TestCase):
         many = [dict(ALERTS[0], stamp=f"2026-12-01 17:{i:02d}:00", message=f"m{i}") for i in range(30)]
         md = self.view(als=many)
         self.assertIn("more alert(s) are in the Word report", md)
+
+    def test_alert_guidance_and_clues_appear_in_report_and_screen(self):
+        evs = [
+            ev("15:42:38.475", "SPEED", "6811", "Slot 4: Speed -> E-STOP"),
+            ev("15:42:56.587", "SLOT", "6811", "Slot 4 Status -> [Common, 128-step, MU=None]"),
+            ev("15:43:57.820", "WITHROTTLE", "-", "VN2.0"),
+            ev("15:43:58.100", "SPEED", "6811", "Slot 4: Speed -> Step 10"),
+        ]
+        als = [
+            {"stamp": "2026-12-15 15:42:56", "last": "2026-12-15 15:42:56", "severity": "warning",
+             "category": "roster", "key": "cv29:6811:128",
+             "message": "Penn Central 6811 (#6811): DCS52 slot is 128-step but roster CV29=32 indicates 14-step",
+             "ref": "loco:6811", "count": 2, "new": True},
+        ]
+        md = self.view(evs=evs, als=als)
+        self.assertIn("Likely causes & suggested fixes", md)
+        self.assertIn("Likely cause:", md)
+        self.assertIn("Suggested fix:", md)
+        self.assertIn("Observed in surrounding events:", md)
+        self.assertIn("E-STOP seen at 15:42:38.475", md)
+        self.assertIn("Use eStop", md)
+
+        d = ad.build_digest(evs, als, None, "dcc_session_20261215_154358.csv", True)
+        tmp = tempfile.mkdtemp()
+        p = rep.write_report(Path(tmp) / "g.docx", d, evs, als, None, True, "3.2.4")
+        xml = read_xml(p, "word/document.xml")
+        self.assertIn("Likely causes &amp; suggested fixes", xml)
+        self.assertIn("Suggested fix:", xml)

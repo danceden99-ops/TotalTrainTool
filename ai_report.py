@@ -6,7 +6,7 @@ sent anywhere. Text is passed through the same scrub as the Gemini prompt (IP ad
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import ai_digest as ad
 from docx_writer import Doc, SEV_FILL
@@ -102,6 +102,156 @@ def findings(d: ad.SessionDigest, alerts: List[dict]) -> List[str]:
     return f
 
 
+def _context_clues(rows: List[dict]) -> str:
+    """Summarize concrete clues observed in the events surrounding an alert."""
+    if not rows:
+        return ""
+    clues: List[str] = []
+    estops = [r for r in rows if "Speed -> E-STOP" in r.get("summary", "")]
+    if estops:
+        clues.append(f"E-STOP seen at {estops[0]['timestamp']}")
+    commons = [r for r in rows if "[Common," in r.get("summary", "")]
+    if commons:
+        clues.append(f"slot released to Common at {commons[0]['timestamp']}")
+    reconnects = [r for r in rows if r.get("event_type") == "WITHROTTLE" and r.get("summary", "").startswith("VN")]
+    if reconnects:
+        clues.append(f"WiThrottle (re)connected at {reconnects[0]['timestamp']}")
+    steals = [r for r in rows if "STEAL" in r.get("summary", "")]
+    if steals:
+        clues.append(f"NULL move / steal at {steals[0]['timestamp']}")
+    moving = [r for r in rows if r.get("event_type") == "SPEED" and "Speed -> Step " in r.get("summary", "")]
+    if moving:
+        clues.append(f"loco ran at speed steps ({len(moving)} command(s))")
+    return "; ".join(clues[:3])
+
+
+def alert_guidance(alert: dict, context_rows: List[dict], d: ad.SessionDigest) -> Tuple[str, str, str]:
+    """Return (likely_cause, suggested_fix, observed_clue) grounded in the alert and surrounding events."""
+    cat = (alert.get("category") or "").lower()
+    key = (alert.get("key") or "").lower()
+    msg = alert.get("message") or ""
+    msg_l = msg.lower()
+    clue = _context_clues(context_rows)
+
+    if cat == "roster" and ("cv29" in key or "cv29" in msg_l):
+        cause = ("The JMRI roster's saved CV29 speed-step bit disagrees with the speed-step mode on the DCS52 slot. "
+                 "This commonly happens when a decoder was programmed without reading CV29 back into DecoderPro.")
+        if any(r.get("event_type") == "SPEED" and "Speed -> Step " in r.get("summary", "") for r in context_rows):
+            cause += " Surrounding events show the loco running on speed steps, so the roster CV29 value may simply be stale."
+        fix = ("In JMRI DecoderPro, read CV29 on the programming track (or enable 28/128-step mode in the Basic pane and save). "
+               "If the loco actually runs erratically or its lights flicker with speed steps, match the DCS52 slot's speed-step mode to the decoder.")
+        return cause, fix, clue
+
+    if cat == "roster" and ("unknown" in key or "not in the jmri roster" in msg_l):
+        if "address 3 " in msg_l or "unknown:3" in key:
+            cause = "Address 3 is the factory-default DCC address for a new or reset decoder."
+            fix = "Program the locomotive's road address on the programming track and add it to your JMRI roster."
+        else:
+            cause = "A throttle selected a DCC address that is not in the loaded JMRI roster (a visiting/new loco or a mistyped address)."
+            fix = "Add the locomotive to your JMRI DecoderPro roster if it belongs on the layout, or verify the address entered on the throttle."
+        return cause, fix, clue
+
+    if cat == "slots":
+        if "slotmax" in key or "slotmax" in msg_l or "refused" in msg_l:
+            cause = "All 20 DCS52 locomotive slots are occupied, so the command station refused a new locomotive request."
+            fix = "Dispatch/release unused locomotives on your throttles or clear idle slots in JMRI's LocoNet Slot Monitor."
+        elif "recovered" in key or "back to" in msg_l:
+            cause = "Slot usage dropped back below the warning threshold after slots were released."
+            fix = "No action needed; keep releasing unused locos when finished."
+        else:
+            cause = "Active, common, and idle slots on the DCS52 are nearing the 20-slot limit."
+            fix = "Release unused locomotives from throttles or JMRI Slot Monitor before acquiring more trains."
+        return cause, fix, clue
+
+    if cat == "steal":
+        cause = ("A throttle performed a NULL move (re-acquire) on a slot already tracked as In-Use, meaning two throttles "
+                 "or a reconnecting WiThrottle client claimed the same locomotive.")
+        fix = ("Release the locomotive from one throttle before acquiring it on another; if using an iPad/phone WiThrottle app, "
+               "avoid switching into Settings while holding active locomotives.")
+        return cause, fix, clue
+
+    if cat == "speedstep":
+        cause = "A throttle or command station changed the slot's speed-step mode (14/28/128) while the locomotive was in use."
+        fix = "Confirm the decoder's CV29 speed-step setting (usually 28/128) and avoid status-editing the slot mid-run."
+        return cause, fix, clue
+
+    if cat == "consist":
+        cause = "A slot was linked, unlinked, or re-linked to a different consist master on LocoNet."
+        fix = "Break/clear the consist cleanly on the throttle or command station before assigning the locomotive to a new consist."
+        return cause, fix, clue
+
+    if cat == "occupancy":
+        cause = "A block occupancy sensor changed state without a recent throttle speed command or matching transponding report."
+        fix = "Check for unpowered/resistor-equipped rolling stock, dirty wheels/track bounce, or sensor/transponding wiring."
+        return cause, fix, clue
+
+    if cat == "transponding":
+        cause = "A transponding locomotive left or cleared a detection zone without appearing in another zone within the timeout."
+        fix = "Check rail/wheel cleanliness, decoder CV61 transponding enable, and RX4/BXP88 zone wiring."
+        return cause, fix, clue
+
+    if cat == "network":
+        if "rejected" in key or "cap:" in key:
+            cause = "The LNWI Wi-Fi interface is at or near its 4-device client limit (this PC counts as 1 device)."
+            fix = "Disconnect an unused phone/tablet from the LNWI Wi-Fi, or monitor via JMRI's WiThrottle server instead."
+        else:
+            cause = "The Layer 3 WiThrottle connection encountered a socket error or unexpected disconnect."
+            fix = "Verify JMRI's WiThrottle server (or LNWI Wi-Fi) is running and reachable on the configured host and port."
+        return cause, fix, clue
+
+    if cat == "sync":
+        cause = "A track power or turnout state change on one layer (LocoNet or WiThrottle) did not appear on the other within the timeout."
+        fix = "Check JMRI/Wi-Fi link stability and confirm JMRI WiThrottle preferences allow broadcasting power/turnout updates."
+        return cause, fix, clue
+
+    return (
+        "Raised by passive monitoring for this category; see the surrounding events for timing and affected address.",
+        "Review the surrounding LocoNet/WiThrottle messages and check JMRI or command-station state if it repeats.",
+        clue,
+    )
+
+
+def summary_guidance(d: ad.SessionDigest, alerts: List[dict], events: List[dict]) -> List[str]:
+    """Concise per-issue root-cause and fix bullets across all alerts and session patterns."""
+    bullets: List[str] = []
+    seen_groups = set()
+    for a in sorted(alerts, key=lambda x: (-ad.SEV_RANK.get(x.get("severity", "info"), 0), x.get("stamp", ""))):
+        cat = (a.get("category") or "").lower()
+        key = (a.get("key") or "").lower()
+        if cat == "roster" and "cv29" in key:
+            grp = "roster:cv29"
+        elif cat == "roster" and "unknown" in key:
+            grp = "roster:unknown"
+        elif cat == "slots" and "recovered" in key:
+            continue
+        elif cat == "slots":
+            grp = "slots"
+        else:
+            grp = f"{cat}:{key.split(':')[0]}"
+        if grp in seen_groups:
+            continue
+        seen_groups.add(grp)
+        ctx = [events[i] for i in ad.alert_context_rows(events, [a])] if events else []
+        cause, fix, _ = alert_guidance(a, ctx, d)
+        bullets.append(f"**{a.get('category', 'alert').title()} ({a.get('severity', 'info')}):** {cause} **Fix:** {fix}")
+
+    if d.error_count:
+        bullets.append(
+            f"**Decode errors ({d.error_count}):** Corrupted or truncated LocoNet frames usually point to electrical noise, "
+            "a loose LocoNet RJ12 cable/splitter, or USB-serial drops. **Fix:** Check LocoNet cables and USB power-saving settings."
+        )
+    estops = sum(1 for e in events if "Speed -> E-STOP" in e.get("summary", ""))
+    reconnects = sum(1 for e in events if e.get("event_type") == "WITHROTTLE" and e.get("summary", "").startswith("VN"))
+    if estops and reconnects:
+        bullets.append(
+            f"**WiThrottle reconnects & E-STOPs ({estops} E-STOP(s), {reconnects} WiThrottle greeting(s)):** "
+            "When a WiThrottle app (such as on an iPad) opens Settings or loses its connection, JMRI's **Use eStop** setting "
+            "automatically sends E-STOP to that throttle's locomotives. **Fix:** Uncheck *Use eStop* (or increase *eStop delay*) in "
+            "JMRI Preferences -> WiThrottle, and avoid opening WiThrottle Settings while trains are running."
+        )
+    return bullets
+
+
 def build_report(d: ad.SessionDigest, events: List[dict], alerts: List[dict], roster=None,
                  include_roster: bool = True, version: str = "", generated: Optional[datetime] = None) -> Doc:
     generated = generated or datetime.now()
@@ -130,6 +280,10 @@ def build_report(d: ad.SessionDigest, events: List[dict], alerts: List[dict], ro
     # ---- 2. summary
     doc.heading("2. Summary of findings")
     doc.bullets(findings(d, alerts))
+    guide = summary_guidance(d, new_alerts, events)
+    if guide:
+        doc.heading("Likely causes & suggested fixes", 2)
+        doc.bullets(guide)
 
     # ---- 3. alerts
     doc.heading("3. Alerts")
@@ -186,6 +340,11 @@ def build_report(d: ad.SessionDigest, events: List[dict], alerts: List[dict], ro
         doc.para(f"**{a['severity'].title()}:** {_s(a['message'])}")
         idx = ad.alert_context_rows(events, [a])
         rows = [events[i] for i in idx]
+        cause, fix, clue = alert_guidance(a, rows, d)
+        doc.para(f"**Likely cause:** {_s(cause)}")
+        doc.para(f"**Suggested fix:** {_s(fix)}")
+        if clue:
+            doc.para(f"**Observed in surrounding events:** {_s(clue)}", italic_note=True)
         if len(rows) > MAX_CONTEXT_ROWS * 3:
             rows = rows[:MAX_CONTEXT_ROWS] + rows[-MAX_CONTEXT_ROWS:]
         lines = compact(rows, roster, use_roster)[:MAX_CONTEXT_ROWS]
@@ -256,6 +415,9 @@ def screen_markdown(d: ad.SessionDigest, events: List[dict], alerts: List[dict],
                       f"Roster names {'included' if use_roster else 'not included'}.", "",
                       "#### Summary of findings", ""]
     out += [f"- {f}" for f in findings(d, alerts)] + [""]
+    guide = summary_guidance(d, new_alerts, events)
+    if guide:
+        out += ["#### Likely causes & suggested fixes", ""] + [f"- {g}" for g in guide] + [""]
 
     out += ["#### Alerts", ""]
     if new_alerts:
@@ -292,6 +454,11 @@ def screen_markdown(d: ad.SessionDigest, events: List[dict], alerts: List[dict],
     for a in wanted:
         out += [f"**{a['severity'].title()} {a['category']} alert at {_s(a.get('stamp', ''))}:** {_s(a['message'])}", ""]
         rows = [events[i] for i in ad.alert_context_rows(events, [a])]
+        cause, fix, clue = alert_guidance(a, rows, d)
+        out += [f"- **Likely cause:** {_s(cause)}", f"- **Suggested fix:** {_s(fix)}"]
+        if clue:
+            out += [f"- **Observed in surrounding events:** {_s(clue)}"]
+        out += [""]
         lines = compact(rows, roster, use_roster)[:SCREEN_CONTEXT_ROWS]
         out += (_md_table(["Time", "Type", "Address", "What happened"], lines) if lines else
                 ["_No matching events in the loaded data for this alert._", ""])
