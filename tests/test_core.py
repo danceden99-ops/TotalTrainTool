@@ -535,6 +535,13 @@ class PreAcquiredSlotTests(Base):
         self.assertTrue(s.address_known)
         self.assertEqual(self.dec.active_slot_count, 1)
 
+    def test_imm_dcc_updates_matching_slot_functions(self):
+        # Slot 12 holds Loco 620; 0xED F9 packet from real capture updates slot 12 functions
+        self.feed(slot_read(12, 620))
+        self.feed(pkt(0xA1, 12, 0x10))  # F0
+        self.feed(bytes.fromhex("ED 0B 7F 33 05 42 6C 21 00 00 5F"))  # F9 on Loco 620
+        self.assertEqual(self.dec.slots[12].functions, "F0 F9")
+
     def test_analog_loco_zero_distinguished_from_unknown(self):
         self.feed(pkt(0xA0, 18, 5))
         self.assertFalse(self.dec.slots[18].address_known)

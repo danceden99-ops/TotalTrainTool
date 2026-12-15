@@ -501,8 +501,7 @@ class LocoNetDecoder:
             ss_str = "28"
         return status_str, consist_str, ss_str
 
-    @staticmethod
-    def _decode_imm_packet(ts: str, pkt: bytes, raw_hex: str) -> PacketEvent:
+    def _decode_imm_packet(self, ts: str, pkt: bytes, raw_hex: str) -> PacketEvent:
         # REPS byte: bits 4-6 = number of valid IM bytes, bits 0-2 = repeat count (LocoNet PE spec).
         # NOTE: release 1.x used (reps & 0x0F); verify against real 0xED traffic.
         reps, dhi = pkt[3], pkt[4]
@@ -520,22 +519,33 @@ class LocoNetDecoder:
             idx = 2
 
         desc = "NMRA Packet"
+        fn_range = None
         if idx < len(dcc):
             cmd = dcc[idx]
             if 0xA0 <= cmd <= 0xAF:
                 funcs = [f"F{9 + i}" for i in range(4) if (cmd & (1 << i))]
                 desc = f"Functions {' '.join(funcs) or 'F9-F12 Off'}"
+                fn_range = (9, 12, funcs)
             elif cmd == 0xDE and idx + 1 < len(dcc):
                 val = dcc[idx + 1]
                 funcs = [f"F{13 + i}" for i in range(8) if (val & (1 << i))]
                 desc = f"Functions {' '.join(funcs) or 'F13-F20 Off'}"
+                fn_range = (13, 20, funcs)
             elif cmd == 0xDF and idx + 1 < len(dcc):
                 val = dcc[idx + 1]
                 funcs = [f"F{21 + i}" for i in range(8) if (val & (1 << i))]
                 desc = f"Functions {' '.join(funcs) or 'F21-F28 Off'}"
+                fn_range = (21, 28, funcs)
             elif 0xEC <= cmd <= 0xEF and idx + 2 < len(dcc):
                 cv = ((cmd & 0x03) << 8 | dcc[idx + 1]) + 1
                 desc = f"Ops-Mode CV {cv} = {dcc[idx + 2]}"
+
+        if fn_range is not None and addr_str.isdigit():
+            target_addr = int(addr_str)
+            lo, hi, funcs = fn_range
+            for sl, s in self.slots.items():
+                if s.address == target_addr and s.status != "Free":
+                    self._update_slot_funcs(sl, lo, hi, funcs, ts)
 
         return PacketEvent(
             ts, "L2-LocoNet", "IMM_DCC", addr_str,

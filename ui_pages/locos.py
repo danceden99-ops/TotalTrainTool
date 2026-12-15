@@ -122,7 +122,7 @@ def build(app, shell):
                     _hc({"name": "speed_steps", "label": "Steps", "field": "speed_steps", "align": "left"}),
                     {"name": "direction", "label": "Dir", "field": "direction", "align": "left"},
                     {"name": "speed", "label": "Speed", "field": "speed", "align": "left"},
-                    _hc({"name": "functions", "label": "Functions", "field": "functions", "align": "left"}),
+                    {"name": "functions", "label": "Functions", "field": "functions", "align": "left"},
                     {"name": "check", "label": "Roster check", "field": "check", "align": "left"},
                     _hc({"name": "last_seen", "label": "Last Seen", "field": "last_seen", "align": "left"}),
                 ],
