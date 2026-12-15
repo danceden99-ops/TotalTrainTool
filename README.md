@@ -106,7 +106,7 @@ Notes: free Gemini accounts may use pasted content to improve Google's products,
 | Group | Page | What it shows |
 | :--- | :--- | :--- |
 | **OPERATE** | **Overview** (home) | Slot gauge, track power, occupied blocks, link health, active locomotives, and a **Recent Alerts** strip (1–4 lines, newest first; click a line to open it in the Alerts page) |
-| | **Locos** | 20-slot table with roster names, thumbnails and function labels, plus a **Consists** tree view |
+| | **Locos** | 20-slot table with roster names, thumbnails and function labels, plus a **Consists** tree view (hardware `MU` and inferred WiFi/app consists) |
 | | **Layout** | **Occupancy** tiles, **Transponding** zones, **Turnouts** state and history |
 | | **Alerts** | Full filterable alert history, acknowledge, details, optional browser beep |
 | **DIAGNOSE** | **WiThrottle** | LNWI/WiThrottle telemetry, capacity, and Layer 2 / Layer 3 correlation statistics |

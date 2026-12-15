@@ -99,6 +99,7 @@ def build(app, shell):
         l3_lbl.set_text(f"L3 WiThrottle: {app.l3_metrics.get('status', '-')}")
         cnt_lbl.set_text(f"{app.pkt_count} frames decoded, {app.err_count} bad")
 
+        wifi_slots = app.engine.inferred_consist_slots()
         rows = []
         for s in d.slots.values():
             if s.status == "In-Use":
@@ -112,10 +113,11 @@ def build(app, shell):
                 else:
                     name = f"Slot {s.slot} (addr unknown)"
                     addr = "?"
+                mu = "WiFi" if (s.consist == "None" and s.slot in wifi_slots) else s.consist
                 rows.append({
                     "slot": s.slot, "name": name,
                     "address": addr,
-                    "speed": s.speed, "direction": s.direction, "consist": s.consist,
+                    "speed": s.speed, "direction": s.direction, "consist": mu,
                     "zone": zone if zone else "-",
                 })
         loco_table.rows = rows[:10]

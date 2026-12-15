@@ -213,6 +213,9 @@ class DiagnosticsEngine:
         self._last_power: Dict[str, Optional[str]] = {"L2": None, "L3": None}
         self._last_turnout: Dict[str, Dict[int, str]] = {"L2": {}, "L3": {}}
         self._last_l3_status = ""
+        self._recent_moves: Deque[Tuple[float, int, int]] = deque()
+        self._sync_pairs: Dict[Tuple[int, int], int] = {}
+        self._slot_addrs: Dict[int, int] = {}
 
     def set_roster(self, roster) -> None:
         self.roster = roster
@@ -318,14 +321,86 @@ class DiagnosticsEngine:
         self.log.add("critical", "slots", "slotmax",
                      "SLOTMAX: DCS52 refused a locomotive request - no free slots", active=True, ttl=60)
 
+    def _clear_inferred_slot(self, slot: int) -> None:
+        for k in [p for p in self._sync_pairs if slot in p]:
+            del self._sync_pairs[k]
+
+    def inferred_consist_slots(self) -> set:
+        """Return slot numbers currently belonging to an inferred WiFi/app consist."""
+        out: set = set()
+        for grp in self.inferred_consists():
+            out.update(grp)
+        return out
+
+    def inferred_consists(self) -> List[List[int]]:
+        """Group In-Use non-MU slots that repeatedly receive identical speed commands within ~250 ms."""
+        adj: Dict[int, set] = {}
+        for (a, b), cnt in self._sync_pairs.items():
+            if cnt < 3:
+                continue
+            sa, sb = self.decoder.slots.get(a), self.decoder.slots.get(b)
+            if not (sa and sb and sa.status == "In-Use" and sb.status == "In-Use"):
+                continue
+            if sa.consist != "None" or sb.consist != "None":
+                continue
+            adj.setdefault(a, set()).add(b)
+            adj.setdefault(b, set()).add(a)
+        seen: set = set()
+        groups: List[List[int]] = []
+        for s in sorted(adj):
+            if s in seen:
+                continue
+            comp: List[int] = []
+            stack = [s]
+            seen.add(s)
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nxt in adj.get(cur, ()):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            if len(comp) >= 2:
+                groups.append(sorted(comp))
+        return groups
+
     def _on_slot(self, d: dict) -> None:
+        slot = d.get("slot")
         addr = d["address"]
+        if slot is not None:
+            prev = self._slot_addrs.get(slot)
+            if d["status"] in ("Free", "Common") or (prev is not None and addr > 0 and prev != addr):
+                self._clear_inferred_slot(slot)
+            if addr > 0 and d["status"] != "Free":
+                self._slot_addrs[slot] = addr
+            elif d["status"] == "Free":
+                self._slot_addrs.pop(slot, None)
         if addr > 0 and d["status"] != "Free":
             self._check_roster(addr, d["steps"])
 
     def _on_speed(self, d: dict) -> None:
-        if d["speed"] > 1:
-            self._last_motion = self.clock()
+        spd = d["speed"]
+        if spd <= 1:
+            return
+        now = self.clock()
+        self._last_motion = now
+        slot = d.get("slot")
+        if slot is None:
+            return
+        s_obj = self.decoder.slots.get(slot)
+        if s_obj is None or s_obj.consist != "None":
+            return
+        while self._recent_moves and now - self._recent_moves[0][0] > 0.25:
+            self._recent_moves.popleft()
+        matched: set = set()
+        for _, other_slot, other_spd in self._recent_moves:
+            if other_slot != slot and other_spd == spd and other_slot not in matched:
+                other_obj = self.decoder.slots.get(other_slot)
+                if other_obj is not None and other_obj.consist == "None":
+                    matched.add(other_slot)
+                    pair = (min(slot, other_slot), max(slot, other_slot))
+                    self._sync_pairs[pair] = self._sync_pairs.get(pair, 0) + 1
+        self._recent_moves.append((now, slot, spd))
 
     def _on_steal(self, d: dict) -> None:
         addr, now = d["address"], self.clock()

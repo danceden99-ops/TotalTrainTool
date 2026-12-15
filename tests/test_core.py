@@ -543,5 +543,36 @@ class PreAcquiredSlotTests(Base):
         self.assertTrue(self.dec.slots[19].address_known)
 
 
+class InferredWifiConsistTests(Base):
+    def test_five_loco_wifi_consist_detected_and_released(self):
+        slots_addrs = [(7, 3194), (8, 1827), (9, 1869), (10, 678), (11, 680)]
+        for sl, ad in slots_addrs:
+            self.feed(slot_read(sl, ad, stat=0x33))  # In-Use, MU=None
+        # 3 synchronized speed steps ~30 ms apart
+        for spd in (3, 11, 19):
+            for sl, _ in slots_addrs:
+                self.feed(pkt(0xA0, sl, spd))
+                self.clock.advance(0.03)
+        self.assertEqual(self.eng.inferred_consists(), [[7, 8, 9, 10, 11]])
+        self.assertEqual(self.eng.inferred_consist_slots(), {7, 8, 9, 10, 11})
+
+        # Releasing slot 7 to Common removes it from the inferred consist
+        self.feed(slot_read(7, 3194, stat=0x13))
+        self.assertEqual(self.eng.inferred_consists(), [[8, 9, 10, 11]])
+
+    def test_simultaneous_stops_do_not_create_consist(self):
+        for sl, ad in [(3, 6812), (4, 6811), (12, 620)]:
+            self.feed(slot_read(sl, ad, stat=0x33))
+        for _ in range(5):
+            for sl in (3, 4, 12):
+                self.feed(pkt(0xA0, sl, 0))
+                self.clock.advance(0.02)
+            for sl in (3, 4, 12):
+                self.feed(pkt(0xA0, sl, 1))
+                self.clock.advance(0.02)
+            self.clock.advance(1.0)
+        self.assertEqual(self.eng.inferred_consists(), [])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,7 @@ def _fmt_funcs(entry, fstr: str) -> str:
 
 def slot_rows(app, shell) -> List[dict]:
     roster = app.roster
+    wifi_slots = app.engine.inferred_consist_slots()
     rows = []
     for s in app.decoder.slots.values():
         entry = roster.lookup(s.address) if (s.address > 0 and roster.count) else None
@@ -41,7 +42,9 @@ def slot_rows(app, shell) -> List[dict]:
             "thumb": f"/roster_img/{s.address}" if (entry and entry.image_path) else "",
             "name": ("> " if selected else "") + disp_name,
             "address": addr_val,
-            "status": s.status, "consist": s.consist, "speed_steps": s.speed_steps,
+            "status": s.status,
+            "consist": "WiFi Consist" if (s.consist == "None" and s.slot in wifi_slots) else s.consist,
+            "speed_steps": s.speed_steps,
             "direction": s.direction, "speed": s.speed,
             "functions": _fmt_funcs(entry, s.functions),
             "check": ("WARN " + mism) if mism else "",
@@ -85,6 +88,12 @@ def consist_nodes(app) -> List[dict]:
         nodes.append({
             "id": "orphans", "label": "Members with unknown parent (consist formed before capture started)",
             "children": [{"id": f"s{o}", "label": label(o)} for o in orphans],
+        })
+    for grp in app.engine.inferred_consists():
+        nodes.append({
+            "id": f"wifi_{'_'.join(str(s) for s in grp)}",
+            "label": f"WiFi / App Consist ({len(grp)} locos — inferred from synchronized speed commands)",
+            "children": [{"id": f"w{s}", "label": label(s)} for s in grp],
         })
     return nodes
 
