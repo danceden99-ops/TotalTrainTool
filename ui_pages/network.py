@@ -29,9 +29,7 @@ def build(app, shell):
                     .classes("text-xs text-slate-500")
 
         ui.separator()
-        with ui.row().classes("items-center gap-2"):
-            ui.label("L2 <-> L3 State Correlation").classes("text-base font-semibold")
-            ui.badge("UNVERIFIED - needs a real LNWI / JMRI capture", color="amber").classes("text-xs")
+        ui.label("L2 <-> L3 State Correlation").classes("text-base font-semibold")
         ui.label(
             "Compares state the WiThrottle server broadcasts (track power, turnouts) with what appears on LocoNet. "
             "Latency is how long the second layer took to follow the first. Alerts are raised only after this server "

@@ -503,5 +503,37 @@ class RosterTests(Base):
         self.assertIsInstance(autodetect_roster_paths(), list)
 
 
+class PreAcquiredSlotTests(Base):
+    def test_speed_and_func_on_unseen_slot_marks_in_use_and_preserves_groups(self):
+        # Slot 12 has no prior 0xE7; throttle sends speed (0xA0), F0-F4 (0xA1), F5-F8 (0xA2), F9-F12 (0xA3)
+        self.feed(pkt(0xA0, 12, 6))
+        s = self.dec.slots[12]
+        self.assertEqual(s.status, "In-Use")
+        self.assertEqual(s.address, 0)
+        self.assertEqual(s.speed, 6)
+        self.assertEqual(self.dec.active_slot_count, 1)
+
+        self.feed(pkt(0xA1, 12, 0x12))  # F0 + F2, FWD
+        self.assertEqual(s.direction, "FWD")
+        self.assertEqual(s.functions, "F0 F2")
+
+        self.feed(pkt(0xA2, 12, 0x05))  # F5 + F7
+        self.assertEqual(s.functions, "F0 F2 F5 F7")
+
+        self.feed(pkt(0xA3, 12, 0x02))  # F10
+        self.assertEqual(s.functions, "F0 F2 F5 F7 F10")
+
+        # Turning F0-F4 off preserves F5-F12
+        self.feed(pkt(0xA1, 12, 0x20))  # REV, F0-F4 off
+        self.assertEqual(s.direction, "REV")
+        self.assertEqual(s.functions, "F5 F7 F10")
+
+        # Subsequent 0xE7 fills in the loco address cleanly
+        self.feed(slot_read(12, 4014))
+        s = self.dec.slots[12]
+        self.assertEqual(s.address, 4014)
+        self.assertEqual(self.dec.active_slot_count, 1)
+
+
 if __name__ == "__main__":
     unittest.main()

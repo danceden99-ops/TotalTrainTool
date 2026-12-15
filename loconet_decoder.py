@@ -118,8 +118,30 @@ class LocoNetDecoder:
     def active_slot_count(self) -> int:
         return sum(
             1 for s in self.slots.values()
-            if s.status in ("In-Use", "Common", "Idle") and s.address > 0
+            if s.status in ("In-Use", "Common", "Idle")
         )
+
+    def _touch_slot(self, slot: int, ts: str) -> None:
+        s = self.slots.get(slot)
+        if s is None:
+            return
+        if s.status == "Free":
+            s.status = "In-Use"
+        s.last_seen = ts
+
+    def _update_slot_funcs(self, slot: int, lo: int, hi: int, active_funcs: List[str], ts: str) -> None:
+        s = self.slots.get(slot)
+        if s is None:
+            return
+        self._touch_slot(slot, ts)
+        kept = []
+        for tok in s.functions.split():
+            if tok.startswith("F") and tok[1:].isdigit() and lo <= int(tok[1:]) <= hi:
+                continue
+            kept.append(tok)
+        merged = kept + [f for f in active_funcs if f]
+        merged.sort(key=lambda t: int(t[1:]) if t.startswith("F") and t[1:].isdigit() else 999)
+        s.functions = " ".join(merged)
 
     def _record_turnout(self, sw_addr: int, state: str, ts: str) -> None:
         t = self.turnouts.setdefault(sw_addr, TurnoutState(addr=sw_addr))
@@ -173,8 +195,8 @@ class LocoNetDecoder:
             slot, spd = pkt[1], pkt[2]
             addr = self._slot_addr_str(slot)
             if slot in self.slots:
+                self._touch_slot(slot, ts)
                 self.slots[slot].speed = spd
-                self.slots[slot].last_seen = ts
                 self._emit("SPEED", slot=slot, address=self.slots[slot].address, speed=spd)
             spd_txt = "STOP" if spd == 0 else ("E-STOP" if spd == 1 else f"Step {spd}")
             return PacketEvent(ts, "L2-LocoNet", "SPEED", addr, f"Slot {slot}: Speed -> {spd_txt}", raw_hex)
@@ -187,8 +209,7 @@ class LocoNetDecoder:
             addr = self._slot_addr_str(slot)
             if slot in self.slots:
                 self.slots[slot].direction = direction
-                self.slots[slot].functions = funcs
-                self.slots[slot].last_seen = ts
+                self._update_slot_funcs(slot, 0, 4, funcs.split(), ts)
             return PacketEvent(ts, "L2-LocoNet", "FUNC", addr, f"Slot {slot}: Dir={direction}, {funcs or 'F0-F4 Off'}", raw_hex)
 
         # Functions F5-F8 (0xA2)
@@ -196,6 +217,8 @@ class LocoNetDecoder:
             slot, snd = pkt[1], pkt[2]
             f_list = [f"F{5+i}" for i in range(4) if (snd & (1 << i))]
             addr = self._slot_addr_str(slot)
+            if slot in self.slots:
+                self._update_slot_funcs(slot, 5, 8, f_list, ts)
             return PacketEvent(ts, "L2-LocoNet", "FUNC", addr, f"Slot {slot}: {' '.join(f_list) or 'F5-F8 Off'}", raw_hex)
 
         # Functions F9-F12 (0xA3)
@@ -203,6 +226,8 @@ class LocoNetDecoder:
             slot, snd2 = pkt[1], pkt[2]
             f_list = [f"F{9+i}" for i in range(4) if (snd2 & (1 << i))]
             addr = self._slot_addr_str(slot)
+            if slot in self.slots:
+                self._update_slot_funcs(slot, 9, 12, f_list, ts)
             return PacketEvent(ts, "L2-LocoNet", "FUNC", addr, f"Slot {slot}: {' '.join(f_list) or 'F9-F12 Off'}", raw_hex)
 
         # Switch / Turnout Command (0xB0, 0xBD with ACK) - also carries OpSw commands when device is in OpSw mode

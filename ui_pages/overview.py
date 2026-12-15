@@ -84,8 +84,11 @@ def build(app, shell):
         slots_bar.props(f"color={color}")
         slots_note.set_text(f"Warning at {cfg.slot_warn_threshold}, critical at {cfg.slot_crit_threshold}")
 
-        pwr_lbl.set_text(d.track_power)
         l3p = app.l3_metrics.get("track_power", "-")
+        if d.track_power == "Unknown" and l3p in ("ON", "OFF"):
+            pwr_lbl.set_text(f"{l3p} (L3)")
+        else:
+            pwr_lbl.set_text(d.track_power)
         pwr_l3.set_text(f"WiThrottle reports: {l3p}" if cfg.l3_enabled else "WiThrottle monitor off")
 
         occ = sorted(k for k, s in d.sensors.items() if s.occupied)
@@ -98,10 +101,12 @@ def build(app, shell):
 
         rows = []
         for s in d.slots.values():
-            if s.status == "In-Use" and s.address > 0:
-                zone = d.loco_zone.get(s.address)
+            if s.status == "In-Use":
+                zone = d.loco_zone.get(s.address) if s.address > 0 else None
+                name = app.name_for(str(s.address)) if s.address > 0 else f"Slot {s.slot} (addr unknown)"
                 rows.append({
-                    "slot": s.slot, "name": app.name_for(str(s.address)) or "-", "address": s.address,
+                    "slot": s.slot, "name": name or "-",
+                    "address": s.address if s.address > 0 else "?",
                     "speed": s.speed, "direction": s.direction, "consist": s.consist,
                     "zone": zone if zone else "-",
                 })
