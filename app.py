@@ -508,8 +508,8 @@ def main_page() -> None:
     # ------------------------------------------------------------------ header + banner
     with ui.header(elevated=False).classes("bg-slate-900 border-b border-slate-700 px-3 py-1"):
         with ui.column().classes("w-full gap-1"):
-            with ui.row().classes("w-full items-center justify-between no-wrap"):
-                with ui.row().classes("items-center gap-2 no-wrap"):
+            with ui.row().classes("w-full items-center justify-between flex-wrap gap-y-1"):
+                with ui.row().classes("items-center gap-2 flex-wrap"):
                     ui.button(icon="menu", on_click=lambda: drawer.toggle()).props("flat dense round")
                     ui.label("TotalTrainTool").classes("text-lg font-bold text-white")
                     with ui.badge(f"v{__version__}", color="grey-8") \
@@ -517,12 +517,14 @@ def main_page() -> None:
                             .on("click", updater_dlg.open):
                         ui.tooltip("Click to check for updates on GitHub")
                     ui.badge("PASSIVE / READ-ONLY", color="green").classes("font-mono text-xs gt-xs tt-hide-compact")
-                    l2_badge = ui.badge("L2: Disconnected", color="grey").classes("gt-xs")
-                    l3_badge = ui.badge("L3: Off", color="grey").classes("gt-sm tt-hide-compact")
+                    with ui.badge("L2: Disconnected", color="grey").classes("gt-xs") as l2_badge:
+                        l2_tip = ui.tooltip("L2: Disconnected")
+                    with ui.badge("L3: Off", color="grey").classes("gt-sm tt-hide-compact") as l3_badge:
+                        l3_tip = ui.tooltip("L3: Off")
                     pwr_badge = ui.badge("Track: Unknown", color="grey")
                     slot_badge = ui.badge("Slots: 0 / 20", color="blue")
                     roster_badge = ui.badge("No roster", color="grey").classes("gt-sm tt-hide-compact")
-                with ui.row().classes("items-center gap-1 no-wrap"):
+                with ui.row().classes("items-center gap-1 flex-wrap"):
                     with ui.row().classes("items-center gap-0 no-wrap bg-sky-900 rounded px-2") as focus_row:
                         focus_lbl = ui.label("").classes("text-xs text-sky-100")
                         ui.button(icon="close", on_click=shell.clear_selection).props("flat dense round size=xs")
@@ -683,7 +685,14 @@ def main_page() -> None:
     def refresh_header() -> None:
         d = st.decoder
         l2 = st.l2_status
-        l2_badge.set_text("L2: SIMULATOR (not live)" if l2 == "Simulator" else f"L2: {l2}")
+        if l2 == "Simulator":
+            l2_short = "L2: SIMULATOR (not live)"
+        elif l2.startswith("Connected (") and "JMRI TCP" in l2:
+            l2_short = "L2: Connected (JMRI TCP)"
+        else:
+            l2_short = f"L2: {l2[:26]}"
+        l2_badge.set_text(l2_short)
+        l2_tip.set_text(f"L2: {l2}")
         l2_badge.props(
             f"color={'green' if l2.startswith('Connected') else 'orange' if l2 == 'Simulator' else 'red' if 'Error' in l2 else 'grey'}"
         )
@@ -691,7 +700,17 @@ def main_page() -> None:
         off_banner.set_visibility(l2 == "Disabled")
 
         l3 = st.l3_metrics.get("status", "Off")
-        l3_badge.set_text("L3: Off" if not st.cfg.l3_enabled else f"L3: {l3[:28]}")
+        if not st.cfg.l3_enabled:
+            l3_short = "L3: Off"
+            l3_full = "L3: Off"
+        elif l3.startswith("Connected"):
+            l3_short = "L3: Connected"
+            l3_full = f"L3: {l3}"
+        else:
+            l3_short = f"L3: {l3[:24]}"
+            l3_full = f"L3: {l3}"
+        l3_badge.set_text(l3_short)
+        l3_tip.set_text(l3_full)
         l3_badge.props(f"color={'green' if l3.startswith('Connected') else 'grey' if not st.cfg.l3_enabled else 'orange'}")
 
         pwr_badge.set_text(f"Track: {d.track_power}")
