@@ -55,9 +55,20 @@ When you extract `TotalTrainTool.zip` and run `TotalTrainTool.exe`, your program
 * **A warning for an unusable JMRI setup.** If JMRI is found, is set to use the DCS52 over USB, and none of its LocoNetOverTcp or WiThrottle servers are turned on (set to start or running), the Layer 2 and Layer 3 steps show a warning: JMRI should not run alongside TotalTrainTool like that, because JMRI holds the USB port and there are no servers to read from. The preferred setup is to let JMRI start first, attached to the DCS52 over USB, with its Layer 2 and Layer 3 servers turned on.
 * **Start JMRI first if it should own the USB port.** Only one program can open the Digitrax COM port. If you want JMRI to use it, start JMRI before TotalTrainTool and choose **JMRI LocoNetOverTcp** (and, for Layer 3, the JMRI WiThrottle option) so TotalTrainTool reads from JMRI's servers. TotalTrainTool never launches JMRI and only listens.
 * **Layer 3 checks that the server is really a WiThrottle server.** It listens for the WiThrottle greeting that JMRI and the LNWI send on connect (nothing is sent), so another program on port 12090 is not mistaken for one. An LNWI that closes the connection at once is reported as possibly at its 4-device limit.
-* **Retry, then give up after 5 minutes.** The Layer 2 USB, Layer 2 LocoNetOverTcp and Layer 3 WiThrottle connections no longer fail on the first attempt. If JMRI (or the port) is not ready, TotalTrainTool tries again every 5 seconds and shows "Waiting for ...". A connection that drops starts a new 5-minute window. When the window runs out it stops, shows "Gave up waiting ...", raises a warning alert and a pop-up, and writes a line to the program log; press **Start** once the source is available. An LNWI that is full is not retried.
+* **Keeps trying.** If JMRI (or the port) is not ready, the Layer 2 USB, Layer 2 LocoNetOverTcp and Layer 3 WiThrottle connections try again every 5 seconds and show "Waiting for ...". After 5 minutes they raise a warning alert and a pop-up, then carry on every 30 seconds until the source appears or you press **Stop**. An LNWI that is full is not retried.
 * **Start-up delay (Setup → System, and the wizard's Windows Tray & Startup step).** When TotalTrainTool starts from Windows sign-in it can wait a number of seconds (0 to 600, default **0**) before it starts listening, so that JMRI or other programs that start with Windows can start first. It applies only to starts from Windows sign-in. A start from Windows sign-in now also starts listening by itself when a real Layer 2 or Layer 3 source is set up (the Simulator and "Disabled" are never started automatically); starting the program by hand still waits for you to press Start.
 * **Empty rosters are called out.** A JMRI roster (local file or web server) with no locomotives is flagged in amber instead of being offered as a roster to load.
+
+### Finding out what went wrong (all listen-only)
+
+These write ordinary alerts, so they appear on the Alerts page and, with **Continuous log to file** on, in `dcc_alertlog_*.csv`. None of them sends anything to the layout.
+
+* **Mark problem** (header button): when something goes wrong on the layout, press it and choose *Stalled*, *Reversed*, *Lost roster* or *Other*, with an optional note. The time is stamped into the message log (layer `MARK`, whatever the log level) and the alert log, with the locomotives last commanded to move.
+* **Stuck command:** the same STOP, E-STOP or take-this-slot request arriving about every second (10 or more times). Repeated while it continues (every 5 minutes) and summarised when it has been quiet for a minute.
+* **Refused request:** the command station refused to move or take a slot, or to add one to a consist, naming the locomotive. The same refusal is reported at most once a minute.
+* **Driven together:** locomotives that receive the same speed commands together (consists made in a throttle or app, which the command station does not know about). Records the members, direction changes, mixed directions, any unit that stops following, and, when the group ends, its top speed step. It is worked out from commands, so two locomotives driven identically by chance would also be listed, and it cannot see whether a locomotive is physically moving.
+* **Connection outages:** when a live connection is lost and restored, with the length of the outage and what was seen at the time (whether a Java program such as JMRI was still running, whether JMRI's web port answered, whether this PC had just slept).
+* **One copy only:** starting TotalTrainTool while it is already running opens the running copy's page instead of starting a second one.
 
 ### Analysis and AI Assist (DIAGNOSE group)
 
@@ -269,7 +280,9 @@ Enabling the **Layer 3 Passive WiThrottle Monitor** alongside **Layer 2** adds:
 | `jmri_info.py` | Read-only detection of an installed JMRI (program folder, last-used profile, server ports, start-up servers, connection kind, roster size), the wizard's JMRI advice, the preferred-setup verdict and the direct-attach alternative |
 | `ai_providers.py` | Primary and backup model slots, provider dispatch and the one-time fall back to the backup |
 | `groq_client.py` | Groq key test, model list and chat (OpenAI-style API), with rate-limit headers |
-| `retry_policy.py` | Retry timing (every 5 s for up to 5 minutes), its messages, and the start-up delay limits |
+| `retry_policy.py` | Retry timing (every 5 s, then every 30 s after 5 minutes), its messages, and the start-up delay limits |
+| `capture_insights.py` | Stuck-command, refused-request, driven-together and outage detection (listen-only, pure logic) |
+| `instance_lock.py` | Stops a second copy from starting |
 | `tray_app.py`, `winstart.py` | System-tray supervisor and the Windows startup entry |
 | `config.py` | Loads and saves `sniffer_config.json` |
 | `stream_logger.py`, `housekeeping.py` | Continuous daily CSV logging, alert export, disk cap, and log-file listing / deletion |

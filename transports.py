@@ -7,7 +7,7 @@ from typing import Callable, List, Optional, Tuple
 import serial
 
 from loconet_decoder import PacketEvent
-from retry_policy import RETRY_INTERVAL_S, RETRY_WINDOW_S, RetryWindow, abandoned_message, waiting_status
+from retry_policy import RETRY_INTERVAL_S, RETRY_WINDOW_S, RetryWindow, long_outage_message, waiting_status
 
 log = logging.getLogger("totaltraintool")
 
@@ -27,7 +27,7 @@ class DirectUSBTransport:
         on_packet: Callable[[bytes], None],
         on_status: Callable[[str], None],
         loop: asyncio.AbstractEventLoop,
-        on_abandon: Optional[Callable[[str, str], None]] = None,
+        on_long_outage: Optional[Callable[[str, str], None]] = None,
         retry_interval: float = RETRY_INTERVAL_S,
         retry_window: float = RETRY_WINDOW_S,
     ) -> None:
@@ -36,7 +36,7 @@ class DirectUSBTransport:
         self.rtscts = rtscts
         self.on_packet = on_packet
         self.on_status = on_status
-        self.on_abandon = on_abandon
+        self.on_long_outage = on_long_outage
         self.loop = loop
         self.retry_interval = retry_interval
         self.retry_window = retry_window
@@ -69,14 +69,12 @@ class DirectUSBTransport:
             if d.log_it:
                 log.info("L2 USB %s (%s), attempt %d, %d s into the retry window",
                          "connection lost" if connected else "not available", err or "closed", d.attempt, int(d.elapsed))
-            if d.give_up:
-                msg = abandoned_message(what, self.retry_window)
-                log.warning("L2 USB retry abandoned after %d attempts: %s", d.attempt, msg)
-                self._post("Gave up waiting for the USB port")
-                if self.on_abandon:
-                    self.loop.call_soon_threadsafe(self.on_abandon, "L2 USB", msg)
-                return
-            self._post(waiting_status(what, self.retry_window))
+            if d.announce:
+                msg = long_outage_message(what, self.retry_window)
+                log.warning("L2 USB still unavailable after %d attempts: %s", d.attempt, msg)
+                if self.on_long_outage:
+                    self.loop.call_soon_threadsafe(self.on_long_outage, "L2 USB", msg)
+            self._post(waiting_status(what, d.slow))
             self._stop_event.wait(d.wait)
         self._post("Disconnected")
 
@@ -124,8 +122,8 @@ class DirectUSBTransport:
 class LocoNetOverTcpTransport:
     """Strictly passive read-only listener for JMRI LocoNetOverTcp (default port 1234).
 
-    If JMRI is not running yet it keeps trying every few seconds for a limited time (so TotalTrainTool can start
-    first at Windows sign-in), then gives up and tells the user. A lost connection starts a new retry window.
+    If JMRI is not running yet it keeps trying every few seconds (so TotalTrainTool can start
+    first at Windows sign-in); after 5 minutes it tells the user and carries on less often.
     """
 
     def __init__(
@@ -134,7 +132,7 @@ class LocoNetOverTcpTransport:
         port: int,
         on_packet: Callable[[bytes], None],
         on_status: Callable[[str], None],
-        on_abandon: Optional[Callable[[str, str], None]] = None,
+        on_long_outage: Optional[Callable[[str, str], None]] = None,
         retry_interval: float = RETRY_INTERVAL_S,
         retry_window: float = RETRY_WINDOW_S,
     ) -> None:
@@ -142,7 +140,7 @@ class LocoNetOverTcpTransport:
         self.port = port
         self.on_packet = on_packet
         self.on_status = on_status
-        self.on_abandon = on_abandon
+        self.on_long_outage = on_long_outage
         self.retry_interval = retry_interval
         self.retry_window = retry_window
         self._task: Optional[asyncio.Task] = None
@@ -157,7 +155,6 @@ class LocoNetOverTcpTransport:
     async def _run(self) -> None:
         retry = RetryWindow(self.retry_interval, self.retry_window)
         what = f"JMRI LocoNetOverTcp at {self.host}:{self.port}"
-        abandoned = False
         try:
             self.on_status(f"Connecting to {self.host}:{self.port}...")
             while True:
@@ -169,21 +166,17 @@ class LocoNetOverTcpTransport:
                     log.info("L2 TCP %s (%s), attempt %d, %d s into the retry window",
                              "connection lost" if connected else "not available", err or "closed by server",
                              d.attempt, int(d.elapsed))
-                if d.give_up:
-                    abandoned = True
-                    msg = abandoned_message(what, self.retry_window)
-                    log.warning("L2 TCP retry abandoned after %d attempts: %s", d.attempt, msg)
-                    self.on_status("Gave up waiting for JMRI LocoNetOverTcp")
-                    if self.on_abandon:
-                        self.on_abandon("L2 TCP", msg)
-                    return
-                self.on_status(waiting_status("JMRI LocoNetOverTcp", self.retry_window))
+                if d.announce:
+                    msg = long_outage_message(what, self.retry_window)
+                    log.warning("L2 TCP still unavailable after %d attempts: %s", d.attempt, msg)
+                    if self.on_long_outage:
+                        self.on_long_outage("L2 TCP", msg)
+                self.on_status(waiting_status("JMRI LocoNetOverTcp", d.slow))
                 await asyncio.sleep(d.wait)
         except asyncio.CancelledError:
             pass
         finally:
-            if not abandoned:
-                self.on_status("Disconnected")
+            self.on_status("Disconnected")
 
     async def _session(self) -> Tuple[bool, str]:
         """One connect-and-read session. Returns (was connected, error class name)."""
@@ -361,7 +354,7 @@ class WiThrottlePassiveMonitor:
         port: int,
         on_event: Callable[[PacketEvent], None],
         on_metrics: Callable[[dict], None],
-        on_abandon: Optional[Callable[[str, str], None]] = None,
+        on_long_outage: Optional[Callable[[str, str], None]] = None,
         retry_interval: float = RETRY_INTERVAL_S,
         retry_window: float = RETRY_WINDOW_S,
     ) -> None:
@@ -369,7 +362,7 @@ class WiThrottlePassiveMonitor:
         self.port = port
         self.on_event = on_event
         self.on_metrics = on_metrics
-        self.on_abandon = on_abandon
+        self.on_long_outage = on_long_outage
         self.retry_interval = retry_interval
         self.retry_window = retry_window
         self._task: Optional[asyncio.Task] = None
@@ -407,16 +400,12 @@ class WiThrottlePassiveMonitor:
             if d.log_it:
                 log.info("L3 WiThrottle %s, attempt %d, %d s into the retry window",
                          "connection lost" if connected else "not available", d.attempt, int(d.elapsed))
-            if d.give_up:
-                msg = abandoned_message(what, self.retry_window)
-                log.warning("L3 WiThrottle retry abandoned after %d attempts: %s", d.attempt, msg)
-                metrics["status"] = "Gave up waiting for the WiThrottle server"
-                metrics["rejected"] = False
-                self.on_metrics(metrics)
-                if self.on_abandon:
-                    self.on_abandon("L3 WiThrottle", msg)
-                return
-            metrics["status"] = waiting_status("the WiThrottle server", self.retry_window)
+            if d.announce:
+                msg = long_outage_message(what, self.retry_window)
+                log.warning("L3 WiThrottle still unavailable after %d attempts: %s", d.attempt, msg)
+                if self.on_long_outage:
+                    self.on_long_outage("L3 WiThrottle", msg)
+            metrics["status"] = waiting_status("the WiThrottle server", d.slow)
             metrics["rejected"] = False
             self.on_metrics(metrics)
             await asyncio.sleep(d.wait)
@@ -475,7 +464,7 @@ class WiThrottlePassiveMonitor:
             if connected:
                 metrics["status"] = f"Error: {exc}"
                 self.on_metrics(metrics)
-            # Not connected: the retry loop reports "Waiting..." and, after the window, "Gave up...". The status is
+            # Not connected: the retry loop reports "Waiting...". The status is
             # not changed on every failed attempt, so the program log is not filled with repeats.
         finally:
             if writer:

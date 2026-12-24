@@ -75,7 +75,7 @@ def main(argv) -> int:
             if ev.summary != row["summary"] and len(diffs) < 12:
                 diffs.append((row["timestamp"], row["raw_hex"], row["summary"], ev.summary))
             max_slots = max(max_slots, dec.active_slot_count)
-        else:
+        elif row["layer"].startswith("L3"):
             eng.on_l3(PacketEvent(row["timestamp"], "L3-WiThrottle", "WITHROTTLE", "-", row["summary"], ""))
             kinds["L3"] += 1
     for _ in range(80):                          # let pending timeouts expire

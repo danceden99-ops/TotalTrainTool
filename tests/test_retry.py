@@ -1,4 +1,4 @@
-"""Retry-and-give-up behaviour of the capture connections (fake clock and local test servers; no real hardware)."""
+"""Retry behaviour of the capture connections (fake clock and local test servers; no real hardware)."""
 import asyncio
 import sys
 import unittest
@@ -13,20 +13,19 @@ from retry_policy import RetryWindow
 
 
 class RetryWindowTests(unittest.TestCase):
-    def test_gives_up_after_the_window_and_logs_sparingly(self) -> None:
+    def test_slows_down_after_the_window_and_announces_once(self) -> None:
         t = [0.0]
         w = RetryWindow(clock=lambda: t[0])
         decisions = []
-        while True:
+        while t[0] <= 900:
             d = w.failure()
             decisions.append(d)
-            if d.give_up:
-                break
             t[0] += d.wait
-        self.assertEqual(decisions[-1].elapsed, 300.0)
-        self.assertEqual(len(decisions), 61)             # attempts at 0, 5, ... 300 s
-        logged = [d.attempt for d in decisions if d.log_it]
-        self.assertEqual(logged, [1, 10, 20, 30, 40, 50, 60, 61])
+        announced = [d for d in decisions if d.announce]
+        self.assertEqual([(d.attempt, d.elapsed) for d in announced], [(61, 300.0)])
+        self.assertEqual({d.wait for d in decisions if not d.slow}, {5.0})
+        self.assertEqual({d.wait for d in decisions if d.slow}, {30.0})
+        self.assertEqual([d.attempt for d in decisions if d.log_it][:8], [1, 10, 20, 30, 40, 50, 60, 61])
 
     def test_success_starts_a_fresh_window(self) -> None:
         t = [0.0]
@@ -36,13 +35,14 @@ class RetryWindowTests(unittest.TestCase):
         w.reset()
         t[0] = 250.0
         d = w.failure()
-        self.assertEqual((d.attempt, d.elapsed, d.give_up), (1, 0.0, False))
+        self.assertEqual((d.attempt, d.elapsed, d.slow), (1, 0.0, False))
 
     def test_texts(self) -> None:
         self.assertEqual(retry_policy.window_text(300), "5 minutes")
         self.assertEqual(retry_policy.window_text(60), "1 minute")
-        self.assertIn("Gave up looking for JMRI", retry_policy.abandoned_message("JMRI"))
-        self.assertIn("5 minutes", retry_policy.waiting_status("JMRI"))
+        self.assertIn("Still no JMRI after 5 minutes", retry_policy.long_outage_message("JMRI"))
+        self.assertIn("every 5 s", retry_policy.waiting_status("JMRI"))
+        self.assertIn("every 30 s", retry_policy.waiting_status("JMRI", slow=True))
 
 
 def _free_port() -> int:
@@ -55,20 +55,20 @@ def _free_port() -> int:
 
 
 class TcpRetryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_gives_up_and_tells_the_user(self) -> None:
-        statuses, abandoned = [], []
+    async def test_tells_the_user_once_and_keeps_trying(self) -> None:
+        statuses, told = [], []
         tr = transports.LocoNetOverTcpTransport("127.0.0.1", _free_port(), lambda p: None, statuses.append,
-                                                on_abandon=lambda src, msg: abandoned.append((src, msg)),
-                                                retry_interval=0.05, retry_window=0.3)
+                                                on_long_outage=lambda src, msg: told.append((src, msg)),
+                                                retry_interval=0.05, retry_window=0.2)
         tr.start()
-        await asyncio.wait_for(tr._task, 5)
-        self.assertEqual(len(abandoned), 1)
-        self.assertIn("Gave up looking for JMRI LocoNetOverTcp", abandoned[0][1])
-        self.assertEqual(statuses[-1], "Gave up waiting for JMRI LocoNetOverTcp")
-        waiting = [s for s in statuses if s.startswith("Waiting")]
-        self.assertTrue(waiting)
-        self.assertEqual(len(set(waiting)), 1)            # constant text, so the program log records it once
-        self.assertNotIn("Disconnected", statuses)
+        await asyncio.sleep(1.2)
+        self.assertFalse(tr._task.done())                 # still trying, well past the window
+        self.assertEqual(len(told), 1)
+        self.assertIn("Still no JMRI LocoNetOverTcp", told[0][1])
+        self.assertIn("every 30 s", statuses[-1])
+        tr.stop()
+        await asyncio.sleep(0.1)
+        self.assertEqual(statuses[-1], "Disconnected")
 
     async def test_connects_when_jmri_starts_late(self) -> None:
         port = _free_port()
@@ -99,29 +99,30 @@ class TcpRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any(s.startswith("Connected") for s in statuses))
 
     async def test_stop_is_clean(self) -> None:
-        statuses, abandoned = [], []
+        statuses, told = [], []
         tr = transports.LocoNetOverTcpTransport("127.0.0.1", _free_port(), lambda p: None, statuses.append,
-                                                on_abandon=lambda *a: abandoned.append(a), retry_interval=0.05,
+                                                on_long_outage=lambda *a: told.append(a), retry_interval=0.05,
                                                 retry_window=5)
         tr.start()
         await asyncio.sleep(0.2)
         tr.stop()
         await asyncio.sleep(0.1)
         self.assertEqual(statuses[-1], "Disconnected")
-        self.assertEqual(abandoned, [])
+        self.assertEqual(told, [])
 
 
 class WiThrottleRetryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_gives_up_when_nothing_is_listening(self) -> None:
-        metrics, abandoned = [], []
+    async def test_keeps_trying_when_nothing_is_listening(self) -> None:
+        metrics, told = [], []
         m = transports.WiThrottlePassiveMonitor("127.0.0.1", _free_port(), lambda e: None,
                                                 lambda d: metrics.append(dict(d)),
-                                                on_abandon=lambda s, msg: abandoned.append(msg),
-                                                retry_interval=0.05, retry_window=0.3)
+                                                on_long_outage=lambda s, msg: told.append(msg),
+                                                retry_interval=0.05, retry_window=0.2)
         m.start()
-        await asyncio.wait_for(m._task, 5)
-        self.assertEqual(len(abandoned), 1)
-        self.assertEqual(metrics[-1]["status"], "Gave up waiting for the WiThrottle server")
+        await asyncio.sleep(1.2)
+        self.assertFalse(m._task.done())
+        m.stop()
+        self.assertEqual(len(told), 1)
         self.assertFalse(any(x["status"].startswith("Error") for x in metrics))
 
     async def test_full_lnwi_is_not_retried(self) -> None:
@@ -174,23 +175,23 @@ class WiThrottleRetryTests(unittest.IsolatedAsyncioTestCase):
 
 
 class UsbRetryTests(unittest.IsolatedAsyncioTestCase):
-    async def test_port_in_use_then_gives_up(self) -> None:
-        statuses, abandoned = [], []
+    async def test_port_in_use_is_reported_then_retried(self) -> None:
+        statuses, told = [], []
         loop = asyncio.get_running_loop()
         with patch.object(transports.serial, "Serial", side_effect=PermissionError("Access is denied")):
             tr = transports.DirectUSBTransport("COM9", 57600, True, lambda p: None, statuses.append, loop,
-                                               on_abandon=lambda s, m: abandoned.append(m),
+                                               on_long_outage=lambda s, m: told.append(m),
                                                retry_interval=0.05, retry_window=0.3)
             tr.start()
             for _ in range(100):
-                if abandoned:
+                if told:
                     break
                 await asyncio.sleep(0.05)
             tr.stop()
         await asyncio.sleep(0.05)
-        self.assertEqual(len(abandoned), 1)
-        self.assertIn("USB port COM9", abandoned[0])
-        self.assertEqual(statuses[-1], "Gave up waiting for the USB port")
+        self.assertEqual(len(told), 1)
+        self.assertIn("USB port COM9", told[0])
+        self.assertNotIn("Gave up", " ".join(statuses))
         self.assertTrue(any(s.startswith("Waiting for the USB port COM9") for s in statuses))
 
 

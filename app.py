@@ -6,10 +6,12 @@ import logging
 import multiprocessing
 import sys
 import time
+import webbrowser
 from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import urlparse
 
 
 # Tray mode: when "Run as tray app" is enabled, the tray supervisor launches the web server as a child
@@ -30,6 +32,8 @@ from fastapi.responses import FileResponse, Response
 from nicegui import app, ui
 
 import pwa
+import capture_insights
+import instance_lock
 
 from config import APP_DIR, CONFIG_FILE, AppConfig, load_config, save_config
 import housekeeping
@@ -100,6 +104,10 @@ class SnifferApp:
         self.csv_over: dict = {}                 # set while stored CSVs exceed the user's limit
         self.csv_snooze_until = 0.0
         self._csv_checked = 0.0
+        self.outages = capture_insights.OutageTracker(self._outage_alert, time.monotonic)
+        self.sleeps = capture_insights.SleepDetector()
+        self._context_tasks: set = set()
+        self._marks = 0
         init_program_logger(self._log_dir())
         log_program_event("PROGRAM START", self.cfg, self.l2_status, self.l3_metrics)
         self.reload_roster()
@@ -178,6 +186,7 @@ class SnifferApp:
         async def _loop() -> None:
             while True:
                 await asyncio.sleep(0.5)
+                self._safe(self._check_sleep)
                 self._safe(self.engine.tick)
                 self._safe(self.stream_logger.tick)
                 self._safe(self.check_csv_limit)
@@ -221,6 +230,52 @@ class SnifferApp:
         except Exception:
             log.exception("diagnostics error")
 
+    # ------------------------------------------------------------------ outages, sleep, marked problems
+    def _outage_alert(self, severity: str, category: str, key: str, message: str, ref: str = "") -> None:
+        log.log(logging.WARNING if severity == "warning" else logging.INFO, "OUTAGE %s", message)
+        self.engine.log.add(severity, category, key, message, ref=ref)
+
+    def _check_sleep(self) -> None:
+        gap = self.sleeps.tick(time.time())
+        if gap and (self.l2_transport or self.l3_monitor):
+            self._outage_alert("warning", "outage", f"sleep:{int(time.time())}",
+                               f"This PC was asleep or stalled for {capture_insights.duration_text(gap)}; nothing "
+                               "was captured during that time")
+
+    def _track_connection(self, source: str, status: str, host: str = "") -> None:
+        if self.outages.status(source, status):
+            try:
+                task = asyncio.get_running_loop().create_task(self._add_drop_context(source, host))
+            except RuntimeError:
+                return                              # no event loop (tests): the outage itself is already logged
+            self._context_tasks.add(task)
+            task.add_done_callback(self._context_tasks.discard)
+
+    async def _add_drop_context(self, source: str, host: str) -> None:
+        await asyncio.sleep(2.0)                    # let a closing JMRI finish, and a resume be noticed
+        slept = self.sleeps.gap if self.sleeps.resumed_at and time.time() - self.sleeps.resumed_at < 60 else 0.0
+        if host:
+            web_port = urlparse(self.cfg.jmri_json_url or "").port or 12080
+            text = await asyncio.to_thread(capture_insights.drop_context, host, web_port, slept)
+        elif slept:
+            text = f"this PC had just resumed after {capture_insights.duration_text(slept)} asleep or stalled"
+        else:
+            text = "check the USB cable and that no other program has taken the port"
+        self._outage_alert("info", "outage", f"context:{source}:{int(time.time())}", f"{source} drop: {text}")
+
+    def mark_problem(self, kind: str, note: str = "") -> str:
+        """Stamp the capture CSV and the alert log at the moment the user sees something wrong on the layout."""
+        self._marks += 1
+        note = " ".join((note or "").split())[:200]
+        moving = self.engine.insights.moving()
+        message = f"PROBLEM MARKED: {kind}" + (f" - {note}" if note else "") + (f" (moving now: {moving})" if moving else "")
+        ev = PacketEvent(datetime.now().strftime("%H:%M:%S.%f")[:-3], "MARK", "MARK", "-", message, "", is_alert=True)
+        self._store_event(ev)                       # kept whatever the message log level is
+        self.engine.log.add("warning", "mark", f"mark:{self._marks}:{time.time():.0f}", message)
+        self.stream_logger.flush()
+        log.warning("PROBLEM MARKED by user: %s", kind)     # the note stays out of the shareable program log
+        return message
+
     # ------------------------------------------------------------------ capture
     def _notify(self, message: str, kind: str = "info") -> None:
         """ui.notify needs a browser page; from a background task (boot start, retry give-up) there is none."""
@@ -229,8 +284,8 @@ class SnifferApp:
         except Exception:
             pass
 
-    def _retry_abandoned(self, source: str, message: str) -> None:
-        """A connection was looked for until the retry window ran out: log it and tell the user."""
+    def _long_outage(self, source: str, message: str) -> None:
+        """A connection has been missing for the whole retry window: log it and tell the user (retrying goes on)."""
         log.warning("%s: %s", source, message)
         self.engine.log.add("warning", "network", f"retry:{source}", f"{source}: {message}")
         self._notify(f"{source}: {message}", "warning")
@@ -266,13 +321,13 @@ class SnifferApp:
             self.l2_transport = DirectUSBTransport(
                 port=self.cfg.com_port, baud=int(self.cfg.baud_rate), rtscts=self.cfg.rtscts,
                 on_packet=self._handle_l2_packet, on_status=self._set_l2_status, loop=loop,
-                on_abandon=self._retry_abandoned,
+                on_long_outage=self._long_outage,
             )
         elif self.cfg.l2_mode == "loconet_over_tcp":
             self.l2_transport = LocoNetOverTcpTransport(
                 host=self.cfg.jmri_tcp_host, port=int(self.cfg.jmri_tcp_port),
                 on_packet=self._handle_l2_packet, on_status=self._set_l2_status,
-                on_abandon=self._retry_abandoned,
+                on_long_outage=self._long_outage,
             )
         else:
             self.l2_transport = SimulatorTransport(
@@ -286,7 +341,7 @@ class SnifferApp:
             self.l3_monitor = WiThrottlePassiveMonitor(
                 host=self.cfg.withrottle_host, port=int(self.cfg.withrottle_port),
                 on_event=self._handle_l3_event, on_metrics=self._set_l3_metrics,
-                on_abandon=self._retry_abandoned,
+                on_long_outage=self._long_outage,
             )
             self.l3_monitor.start()
             self.engine.check_capacity()
@@ -301,6 +356,8 @@ class SnifferApp:
             self._notify("Passive capture started", "positive")
 
     def stop_capture(self) -> None:
+        self._safe(self.outages.stop)
+        self._safe(self.engine.insights.flush)      # group summaries and unfinished stuck commands
         if self.l2_transport:
             self.l2_transport.stop()
             self.l2_transport = None
@@ -320,6 +377,9 @@ class SnifferApp:
     def _set_l2_status(self, status: str) -> None:
         if status != self.l2_status:
             log.info("L2 %s status: %s -> %s", self.cfg.l2_mode, self.l2_status, status)
+            if self.cfg.l2_mode in ("direct_usb", "loconet_over_tcp"):
+                tcp = self.cfg.l2_mode == "loconet_over_tcp"
+                self._safe(self._track_connection, "Layer 2", status, self.cfg.jmri_tcp_host if tcp else "")
         if status == "Disconnected" and self.cfg.l2_mode == "simulator":
             self.l2_status = "Simulator"
         elif self.cfg.l2_mode not in ("direct_usb", "loconet_over_tcp", "simulator"):
@@ -343,6 +403,7 @@ class SnifferApp:
         if metrics.get("status") != prev:
             log.info("L3 WiThrottle %s:%s status: %s -> %s%s", self.cfg.withrottle_host, self.cfg.withrottle_port,
                      prev, metrics.get("status"), " (REJECTED by server)" if metrics.get("rejected") else "")
+            self._safe(self._track_connection, "Layer 3", str(metrics.get("status", "")), self.cfg.withrottle_host)
         self.l3_metrics = dict(metrics)
         self._safe(self.engine.on_l3_metrics, self.l3_metrics)
 
@@ -379,8 +440,10 @@ class SnifferApp:
         self.version += 1
 
     def _append_event(self, ev: PacketEvent) -> None:
-        if not self._should_log(ev):
-            return
+        if self._should_log(ev):
+            self._store_event(ev)
+
+    def _store_event(self, ev: PacketEvent) -> None:
         self.stream_logger.write_event(ev)
         limit = max(100, int(self.cfg.max_log_messages))
         if len(self.events) >= limit:
@@ -472,6 +535,7 @@ async def _startup() -> None:
 
 @app.on_shutdown
 def _shutdown() -> None:
+    app_state._safe(app_state.engine.insights.flush)
     app_state.stream_logger.close()
 
 
@@ -552,6 +616,9 @@ def main_page() -> None:
                     sound_btn = ui.button(icon="volume_off", on_click=lambda: toggle_sound()).props("flat dense round")
                     with ui.button(icon="notifications", on_click=lambda: shell.navigate("alerts")).props("flat dense round"):
                         bell_badge = ui.badge("0", color="grey").props("floating")
+                    with ui.button("Mark problem", icon="flag", on_click=lambda: mark_dlg.open(), color="warning") \
+                            .props("dense").classes("tt-iconbtn"):
+                        ui.tooltip("Something just went wrong on the layout: stamp the logs with it")
                     ui.button("Start", icon="play_arrow", on_click=st.start_capture, color="positive") \
                         .props("dense").classes("tt-iconbtn")
                     ui.button("Stop", icon="stop", on_click=st.stop_capture, color="negative") \
@@ -580,6 +647,28 @@ def main_page() -> None:
                     .classes("text-sm text-white flex-1")
                 ui.button("Setup", on_click=setup.open).props("dense flat color=white no-caps")
             off_banner.set_visibility(False)
+
+    # ------------------------------------------------------------------ mark a problem
+    with ui.dialog() as mark_dlg, ui.card().classes("w-[420px] max-w-full gap-2"):
+        ui.label("Mark a problem").classes("text-base font-semibold")
+        ui.label("Stamps the time into the alert log and message log, so it can be found later. "
+                 "Nothing is sent to the layout.").classes("text-sm")
+        mark_note = ui.input("Note (optional): which train, where").props("dense outlined maxlength=200") \
+            .classes("w-full")
+
+        def mark(kind: str) -> None:
+            st.mark_problem(kind, mark_note.value or "")
+            mark_note.value = ""
+            mark_dlg.close()
+            saved = st.stream_logger.enabled
+            ui.notify(f"Marked: {kind}" + ("" if saved else ". Continuous log is off: export the logs before closing"),
+                      type="positive" if saved else "warning")
+
+        with ui.row().classes("w-full gap-2"):
+            for kind in ("Stalled", "Reversed", "Lost roster", "Other"):
+                ui.button(kind, on_click=lambda k=kind: mark(k)).props("no-caps")
+        with ui.row().classes("w-full justify-end"):
+            ui.button("Cancel", on_click=mark_dlg.close).props("flat")
 
     # ------------------------------------------------------------------ AI switched off in Setup
     with ui.dialog() as ai_off_dialog, ui.card().classes("w-[460px] max-w-full gap-2"):
@@ -807,5 +896,13 @@ def main_page() -> None:
 if __name__ in {"__main__", "__mp_main__"}:
     multiprocessing.freeze_support()
     _headless = "--server" in sys.argv or "--boot" in sys.argv     # tray / start-at-boot: don't pop a browser
+    if __name__ == "__main__" and multiprocessing.parent_process() is None:
+        _instance = instance_lock.claim(8080)      # held until this process ends
+        if _instance is None:
+            log.warning("PROGRAM NOT STARTED: another copy of TotalTrainTool is already running")
+            print("TotalTrainTool is already running: http://localhost:8080", file=sys.stderr)
+            if not _headless:
+                webbrowser.open("http://localhost:8080")
+            sys.exit(0)
     ui.run(host="0.0.0.0", port=8080, title=f"TotalTrainTool {__version__} (Passive)", reload=False,
            show=not _headless)

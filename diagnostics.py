@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Callable, Deque, Dict, List, Optional, Tuple
 
+import capture_insights
 import l3_parser
 from loconet_decoder import LocoNetDecoder, PacketEvent
 
@@ -196,10 +197,14 @@ class DiagnosticsEngine:
         self.sync = SyncStats()
         self.unrostered: Dict[int, str] = {}      # address -> first seen time
         self.mismatch: Dict[int, str] = {}        # address -> description of speed-step mismatch
+        self.insights = None
         self.reset_session()
 
     # ------------------------------------------------------------------ session
     def reset_session(self) -> None:
+        if self.insights is not None:
+            self.insights.flush()                 # write the summary of anything still being watched
+        self.insights = capture_insights.CaptureInsights(self._emit_insight, self._slot_who, self._who)
         self.started = self.clock()
         self.l3_seen = False
         self._slot_level = 0
@@ -216,6 +221,9 @@ class DiagnosticsEngine:
         self._recent_moves: Deque[Tuple[float, int, int]] = deque()
         self._sync_pairs: Dict[Tuple[int, int], int] = {}
         self._slot_addrs: Dict[int, int] = {}
+
+    def _emit_insight(self, severity: str, category: str, key: str, message: str, ref: str = "") -> None:
+        self.log.add(severity, category, key, message, ref=ref)
 
     def set_roster(self, roster) -> None:
         self.roster = roster
@@ -257,6 +265,7 @@ class DiagnosticsEngine:
             h = handlers.get(sig.kind)
             if h:
                 h(sig.data)
+        self.insights.on_packet(ev.raw_hex, self.clock())
         self._check_slot_level()
 
     # ------------------------------------------------------------------ L3 entry point
@@ -559,6 +568,7 @@ class DiagnosticsEngine:
         now = self.clock() if now is None else now
         cfg = self.cfg
         self.log.expire(now)
+        self.insights.tick(now)
         self._check_slot_level()
 
         for n, t0 in list(self._pending_occ.items()):
